@@ -1,3 +1,4 @@
 include:
   - services/likec4/compose.yaml
   - services/wrapper/compose.yaml
+  - services/seafile/compose.yaml

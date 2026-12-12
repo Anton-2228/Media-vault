@@ -1,0 +1,79 @@
+# Seafile только для разработки и тестов. Рабочий Seafile — отдельный сервер вне проекта.
+# Образец — официальный seafile-server.yml для Seafile 14 CE; SeaDoc, сервер уведомлений,
+# сервер метаданных и AI выключены: системе они не нужны.
+# Обращается к Seafile только wrapper (см. README.md).
+
+services:
+  seafile:
+    image: seafileltd/seafile-mc:14.0.12
+    environment:
+      SEAFILE_MYSQL_DB_HOST: seafile-db
+      SEAFILE_MYSQL_DB_PORT: 3306
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_DB_PASSWORD:-seafile}
+      INIT_SEAFILE_MYSQL_ROOT_PASSWORD: ${SEAFILE_DB_ROOT_PASSWORD:-seafile-root}
+      SEAFILE_MYSQL_DB_CCNET_DB_NAME: ccnet_db
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      SEAFILE_MYSQL_DB_SEAHUB_DB_NAME: seahub_db
+      TIME_ZONE: Etc/UTC
+      # Учетная запись администратора создается только при первом запуске
+      INIT_SEAFILE_ADMIN_EMAIL: ${SEAFILE_ADMIN_EMAIL:-admin@example.com}
+      INIT_SEAFILE_ADMIN_PASSWORD: ${SEAFILE_ADMIN_PASSWORD:-seafile}
+      # Из имени хоста Seafile строит ссылки загрузки и скачивания, которые отдает API.
+      # Скрипт установки требует точку в имени
+      SEAFILE_SERVER_HOSTNAME: ${SEAFILE_SERVER_HOSTNAME:-seafile.internal}
+      SEAFILE_SERVER_PROTOCOL: http
+      # Не короче 32 символов
+      JWT_PRIVATE_KEY: ${SEAFILE_JWT_PRIVATE_KEY:-media-vault-seafile-dev-jwt-private-key}
+      SEAFILE_LOG_TO_STDOUT: "true"
+      ENABLE_GO_FILESERVER: "true"
+      ENABLE_SEAFDAV: "false"
+      ENABLE_SEADOC: "false"
+      ENABLE_NOTIFICATION_SERVER: "false"
+      ENABLE_METADATA_MANAGEMENT: "false"
+      ENABLE_SEAFILE_AI: "false"
+      CACHE_PROVIDER: redis
+      REDIS_HOST: seafile-redis
+      REDIS_PORT: 6379
+    volumes:
+      - seafile-data:/shared
+    ports:
+      - "127.0.0.1:${SEAFILE_PUBLISHED_PORT:-8088}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:80/api2/ping/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    depends_on:
+      seafile-db:
+        condition: service_healthy
+      seafile-redis:
+        condition: service_started
+    restart: unless-stopped
+
+  seafile-db:
+    image: mariadb:10.11
+    environment:
+      MYSQL_ROOT_PASSWORD: ${SEAFILE_DB_ROOT_PASSWORD:-seafile-root}
+      MYSQL_LOG_CONSOLE: "true"
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - seafile-db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh", "--connect", "--mariadbupgrade", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # Кеш Seafile. Системных данных в нем нет, поэтому без сохранения на диск
+  seafile-redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+
+volumes:
+  seafile-data:
+  seafile-db-data:
