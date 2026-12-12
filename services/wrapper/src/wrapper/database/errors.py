@@ -13,6 +13,7 @@ class RefusalReason(StrEnum):
     ID_NOT_ISSUED = "id_not_issued"
     CONFLICTS = "conflicts"
     TRANSITION_NOT_ALLOWED = "transition_not_allowed"
+    NAME_TAKEN = "name_taken"
 
 
 class DatabaseUnavailableError(Exception):

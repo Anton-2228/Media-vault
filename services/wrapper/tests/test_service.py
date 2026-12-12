@@ -1,5 +1,6 @@
 import json
 import logging
+from pathlib import Path
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
@@ -12,12 +13,13 @@ from wrapper.database.models import Base
 from wrapper.database.postgres import PostgresDatabase
 from wrapper.logs import JsonFormatter
 from wrapper.main import create_app
+from wrapper.storage.local import LocalDiskStorage
 
 
-def test_stopped_database_gives_storage_unavailable():
+def test_stopped_database_gives_storage_unavailable(tmp_path: Path):
     postgres = PostgresContainer(POSTGRES_IMAGE, driver="psycopg").start()
     database = PostgresDatabase(postgres.get_connection_url(), connect_timeout=2)
-    with TestClient(create_app(database)) as client:
+    with TestClient(create_app(database, LocalDiskStorage(tmp_path))) as client:
         try:
             migrate(postgres.get_connection_url())
             body = new_operation()

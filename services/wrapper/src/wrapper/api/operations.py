@@ -1,9 +1,9 @@
 import logging
-from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Response, status
 
+from wrapper.api.dependencies import DatabaseDependency
 from wrapper.api.schemas import (
     AddStepRequest,
     CompareAndSetRequest,
@@ -12,17 +12,9 @@ from wrapper.api.schemas import (
     TransitionRequest,
 )
 from wrapper.database.dto import IssuedIdDTO, OperationDTO, StepDTO
-from wrapper.database.interface import Database
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-
-def get_database(request: Request) -> Database:
-    return request.app.state.database
-
-
-DatabaseDependency = Annotated[Database, Depends(get_database)]
 
 
 @router.post("/issued-ids")

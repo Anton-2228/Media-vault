@@ -6,6 +6,8 @@ from uuid import UUID
 
 from wrapper.database.dto import (
     FileName,
+    HistoryEntryDTO,
+    IndexEntryDTO,
     IssuedIdDTO,
     OperationDTO,
     OperationState,
@@ -96,6 +98,54 @@ class Database(ABC):
 
         Возвращает шаг и признак, записал ли его этот вызов. Повтор с тем же id шага
         возвращает записанный шаг.
+        """
+
+    @abstractmethod
+    async def check_file_action(
+        self, operation_id: UUID, *, expected_state: OperationState, step_number: int | None
+    ) -> OperationDTO:
+        """Условие примитива 8, которое проверяется непосредственно перед обращением к хранилищу.
+
+        Операция в `expected_state`, а шаг `step_number` — следующий по порядку, то есть еще не
+        записан. Без номера проверяется только состояние: так проверяется очистка корзины,
+        которая шагом не является.
+        """
+
+    @abstractmethod
+    async def upsert_index_entry(
+        self,
+        operation_id: UUID,
+        *,
+        step_id: UUID,
+        number: int,
+        expected_state: OperationState,
+        data: dict[str, Any],
+        entry: IndexEntryDTO,
+        history: Collection[HistoryEntryDTO],
+    ) -> tuple[StepDTO, bool]:
+        """Примитив 7: задать индексную запись файла и все строки его истории, записав шаг.
+
+        Запись создается или заменяется по id файла. Строки истории приводятся к `history`,
+        списку из json файла: недостающие вставляются, лишние удаляются, существующие не
+        меняются. Поэтому тот же вызов восстанавливает запись по прежнему json при откате.
+        Запись с парой «источник + имя» другого файла получает отказ `name_taken`. Условия шага
+        и повтор — как у `add_step`; повтор возвращает записанный шаг и индекс не трогает.
+        """
+
+    @abstractmethod
+    async def delete_index_entry(
+        self,
+        operation_id: UUID,
+        *,
+        step_id: UUID,
+        number: int,
+        expected_state: OperationState,
+        data: dict[str, Any],
+        file_id: UUID,
+    ) -> tuple[StepDTO, bool]:
+        """Примитив 7: удалить индексную запись файла вместе с его историей, записав шаг.
+
+        Записи может уже не быть. Условия шага и повтор — как у `add_step`.
         """
 
     @abstractmethod

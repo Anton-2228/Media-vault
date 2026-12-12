@@ -10,6 +10,7 @@ from testcontainers.community.postgres import PostgresContainer
 
 from wrapper.database.postgres import PostgresDatabase
 from wrapper.main import create_app
+from wrapper.storage.local import LocalDiskStorage
 
 POSTGRES_IMAGE = "postgres:18-alpine"
 
@@ -30,10 +31,17 @@ def database_url() -> Iterator[str]:
 
 
 @pytest.fixture(scope="session")
-def client(database_url: str) -> Iterator[TestClient]:
+def storage_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Корень хранилища на локальном диске, с которым работает `client`."""
+    return tmp_path_factory.mktemp("storage")
+
+
+@pytest.fixture(scope="session")
+def client(database_url: str, storage_root: Path) -> Iterator[TestClient]:
     # Внутри `with` все запросы идут в одном цикле событий, в том числе из разных потоков.
     # Без него на каждый запрос создавался бы свой цикл, а соединения пула привязаны к циклу.
-    with TestClient(create_app(PostgresDatabase(database_url))) as client:
+    app = create_app(PostgresDatabase(database_url), LocalDiskStorage(storage_root))
+    with TestClient(app) as client:
         yield client
 
 

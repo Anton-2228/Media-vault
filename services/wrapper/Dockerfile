@@ -16,8 +16,13 @@ COPY alembic ./alembic
 COPY src ./src
 RUN uv sync --frozen --no-dev
 
+# Корень хранилища на локальном диске. Именованный том при первом подключении получает
+# владельца этой директории, поэтому сервис под nobody может в него писать.
+RUN mkdir /storage && chown nobody:nogroup /storage
+
 ENV PATH="/app/.venv/bin:$PATH" \
-    WRAPPER_HOST=0.0.0.0
+    WRAPPER_HOST=0.0.0.0 \
+    WRAPPER_STORAGE_ROOT=/storage
 
 USER nobody
 EXPOSE 8000

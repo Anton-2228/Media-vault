@@ -32,7 +32,7 @@ def issue_and_create(client: TestClient, body: dict):
 
 @pytest.fixture
 def indexed(database_url: str):
-    """Добавляет индексную запись напрямую: примитива для этого до шага 1.4 нет."""
+    """Добавляет индексную запись напрямую: примитиву 7 нужна операция, которая ее запишет."""
     engine = create_engine(database_url, poolclass=NullPool)
 
     def add(name: dict | None = None) -> tuple[str, dict]:

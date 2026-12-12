@@ -6,13 +6,15 @@ from uuid import UUID
 
 from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from wrapper.database.dto import (
     CreationConflicts,
     FileName,
+    HistoryEntryDTO,
+    IndexEntryDTO,
     IssuedIdDTO,
     OperationDTO,
     OperationState,
@@ -29,6 +31,7 @@ from wrapper.database.interface import Database
 from wrapper.database.mappers import IssuedIdMapper, OperationMapper, StepMapper
 from wrapper.database.models import (
     FileLockModel,
+    HistoryEntryModel,
     IndexEntryModel,
     IssuedIdModel,
     NameReservationModel,
@@ -336,31 +339,145 @@ class PostgresDatabase(Database):
         data: dict[str, Any],
     ) -> tuple[StepDTO, bool]:
         async with self._transaction() as session:
-            # Блокировка строки делает проверки ниже и вставку одним неделимым действием:
-            # между ними не пройдет ни перевод состояния, ни другой шаг. Одного внешнего
-            # ключа мало: его блокировка не мешает одновременному переводу состояния.
-            operation = OperationMapper.to_dto(await self._get(session, operation_id, lock=True))
+            operation = await self._lock(session, operation_id)
+            return await self._add_step(session, operation, step_id, number, expected_state, data)
 
-            recorded = await session.get(StepModel, step_id)
-            if recorded is not None:
-                if recorded.operation_id == operation_id and recorded.number == number:
-                    return StepMapper.to_dto(recorded), False
-                raise PrimitiveRefusedError(operation_id, RefusalReason.STEP_ID_TAKEN, operation)
-
+    async def check_file_action(
+        self, operation_id: UUID, *, expected_state: OperationState, step_number: int | None
+    ) -> OperationDTO:
+        async with self._transaction() as session:
+            operation = OperationMapper.to_dto(await self._get(session, operation_id))
             if operation.state != expected_state:
                 raise PrimitiveRefusedError(operation_id, RefusalReason.STATE_MISMATCH, operation)
-
-            last_number = await session.scalar(
-                select(func.max(StepModel.number)).where(StepModel.operation_id == operation_id)
-            )
-            if number != (last_number or 0) + 1:
+            if step_number is not None and step_number != await self._next_number(
+                session, operation_id
+            ):
                 raise PrimitiveRefusedError(operation_id, RefusalReason.NUMBER_NOT_NEXT, operation)
+            return operation
 
-            step = StepModel(id=step_id, operation_id=operation_id, number=number, data=data)
-            session.add(step)
-            await session.flush()
-            await session.refresh(step)
-            return StepMapper.to_dto(step), True
+    async def upsert_index_entry(
+        self,
+        operation_id: UUID,
+        *,
+        step_id: UUID,
+        number: int,
+        expected_state: OperationState,
+        data: dict[str, Any],
+        entry: IndexEntryDTO,
+        history: Collection[HistoryEntryDTO],
+    ) -> tuple[StepDTO, bool]:
+        async with self._transaction() as session:
+            operation = await self._lock(session, operation_id)
+            step, recorded = await self._add_step(
+                session, operation, step_id, number, expected_state, data
+            )
+            if recorded:
+                await self._set_index_entry(session, operation, entry, history)
+            return step, recorded
+
+    async def delete_index_entry(
+        self,
+        operation_id: UUID,
+        *,
+        step_id: UUID,
+        number: int,
+        expected_state: OperationState,
+        data: dict[str, Any],
+        file_id: UUID,
+    ) -> tuple[StepDTO, bool]:
+        async with self._transaction() as session:
+            operation = await self._lock(session, operation_id)
+            step, recorded = await self._add_step(
+                session, operation, step_id, number, expected_state, data
+            )
+            if recorded:
+                # Строки истории удаляет внешний ключ с ON DELETE CASCADE.
+                await session.execute(
+                    delete(IndexEntryModel).where(IndexEntryModel.file_id == file_id)
+                )
+            return step, recorded
+
+    @staticmethod
+    async def _set_index_entry(
+        session: AsyncSession,
+        operation: OperationDTO,
+        entry: IndexEntryDTO,
+        history: Collection[HistoryEntryDTO],
+    ) -> None:
+        values = entry.model_dump()
+        try:
+            await session.execute(
+                insert(IndexEntryModel)
+                .values(values)
+                .on_conflict_do_update(
+                    index_elements=[IndexEntryModel.file_id],
+                    set_={key: value for key, value in values.items() if key != "file_id"},
+                )
+            )
+        except IntegrityError as error:
+            # Upsert снимает конфликт по id файла, но не по паре «источник + имя» другого файла.
+            if error.orig.diag.constraint_name != "uq_metadata_index_source_name":
+                raise
+            raise PrimitiveRefusedError(
+                operation.id, RefusalReason.NAME_TAKEN, operation
+            ) from error
+
+        await session.execute(
+            delete(HistoryEntryModel).where(
+                HistoryEntryModel.file_id == entry.file_id,
+                HistoryEntryModel.operation_id.not_in([row.operation_id for row in history]),
+            )
+        )
+        if history:
+            # Строка истории идемпотентна по id операции: повтор не создает вторую.
+            await session.execute(
+                insert(HistoryEntryModel)
+                .values([row.model_dump() for row in history])
+                .on_conflict_do_nothing()
+            )
+
+    async def _lock(self, session: AsyncSession, operation_id: UUID) -> OperationDTO:
+        """Прочитать операцию под блокировкой строки до конца транзакции.
+
+        Блокировка делает проверки шага и запись под ним одним неделимым действием: между ними
+        не пройдет ни перевод состояния, ни другой шаг. Одного внешнего ключа шага мало: его
+        блокировка не мешает одновременному переводу состояния.
+        """
+        return OperationMapper.to_dto(await self._get(session, operation_id, lock=True))
+
+    async def _add_step(
+        self,
+        session: AsyncSession,
+        operation: OperationDTO,
+        step_id: UUID,
+        number: int,
+        expected_state: OperationState,
+        data: dict[str, Any],
+    ) -> tuple[StepDTO, bool]:
+        """Записать шаг операции, заблокированной `_lock` в этой же транзакции."""
+        recorded = await session.get(StepModel, step_id)
+        if recorded is not None:
+            if recorded.operation_id == operation.id and recorded.number == number:
+                return StepMapper.to_dto(recorded), False
+            raise PrimitiveRefusedError(operation.id, RefusalReason.STEP_ID_TAKEN, operation)
+
+        if operation.state != expected_state:
+            raise PrimitiveRefusedError(operation.id, RefusalReason.STATE_MISMATCH, operation)
+        if number != await self._next_number(session, operation.id):
+            raise PrimitiveRefusedError(operation.id, RefusalReason.NUMBER_NOT_NEXT, operation)
+
+        step = StepModel(id=step_id, operation_id=operation.id, number=number, data=data)
+        session.add(step)
+        await session.flush()
+        await session.refresh(step)
+        return StepMapper.to_dto(step), True
+
+    @staticmethod
+    async def _next_number(session: AsyncSession, operation_id: UUID) -> int:
+        last_number = await session.scalar(
+            select(func.max(StepModel.number)).where(StepModel.operation_id == operation_id)
+        )
+        return (last_number or 0) + 1
 
     @staticmethod
     async def _get(
