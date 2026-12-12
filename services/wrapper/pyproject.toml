@@ -1,0 +1,40 @@
+[project]
+name = "wrapper"
+version = "0.1.0"
+description = "Media Vault: сервис-обертка над базой знаний"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "alembic>=1.20.1",
+    "fastapi>=0.168.0",
+    "prometheus-client>=0.26.0",
+    "psycopg[binary]>=3.3.10",
+    "pydantic-settings>=2.16.4",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "uvicorn>=0.56.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.13,<0.13"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+    "testcontainers>=4.15.0",
+]
+
+[tool.ruff.lint.isort]
+# Каталог миграций тоже называется alembic, а импортируется установленный пакет.
+known-third-party = ["alembic"]

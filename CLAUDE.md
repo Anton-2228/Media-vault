@@ -21,12 +21,19 @@ Run from the repository root:
 - `docker compose up -d likec4` serves only the diagrams, at http://127.0.0.1:5173 with live reload.
 - `docker compose run --rm likec4 validate` checks the `.c4` model for syntax and semantic errors. Run it after every edit of the model.
 
+Run from a service directory, for example `services/wrapper/`:
+
+- `uv run pytest` runs the tests of that service; `uv run pytest tests/test_steps.py -k out_of_order` runs one. Tests that need a database start a real PostgreSQL through testcontainers, so Docker must be running.
+- `uv run ruff check` and `uv run ruff format` lint and format.
+- The `README.md` of a service lists its environment variables, the ways to start it and its contracts: endpoint paths, field names, response codes.
+
 ## Working with the spec
 
 - The spec is too large for one default `Read`. Grep for the uppercase section heading, then read from that line. Sections refer to each other by heading (`см. раздел "ОПЕРАЦИИ"`).
 - A design change goes into both files in the same commit. Almost every commit in the history touches both.
 - One rule is usually stated in several sections: the service's entry under `МИКРОСЕРВИСЫ`, the flow section, `ОПЕРАЦИИ`, `ФОНОВЫЕ ЗАДАЧИ`, `НАБЛЮДАЕМОСТЬ`. Grep for the term and update every place, or the spec will contradict itself.
 - Spec and diagram text stay in Russian. Commit messages are in English.
+- Code comments and docstrings are written in Russian, in every file including `Dockerfile`, `compose.yaml` and `pyproject.toml`. Identifiers stay English.
 
 Section headings, in order:
 

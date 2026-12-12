@@ -1,0 +1,42 @@
+x-wrapper-environment: &wrapper-environment
+  WRAPPER_DATABASE_URL: postgresql+psycopg://wrapper:${WRAPPER_DB_PASSWORD:-wrapper}@wrapper-db:5432/wrapper
+  WRAPPER_LOG_LEVEL: ${WRAPPER_LOG_LEVEL:-INFO}
+
+services:
+  wrapper:
+    build: .
+    environment: *wrapper-environment
+    ports:
+      - "127.0.0.1:${WRAPPER_PUBLISHED_PORT:-8001}:8000"
+    depends_on:
+      wrapper-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  wrapper-migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment: *wrapper-environment
+    depends_on:
+      wrapper-db:
+        condition: service_healthy
+
+  wrapper-db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: wrapper
+      POSTGRES_PASSWORD: ${WRAPPER_DB_PASSWORD:-wrapper}
+      POSTGRES_DB: wrapper
+    volumes:
+      - wrapper-db-data:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:${WRAPPER_DB_PUBLISHED_PORT:-5441}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wrapper -d wrapper"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  wrapper-db-data:
