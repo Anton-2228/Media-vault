@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Media Vault collects media from many sources (Telegram, phones and so on) into one central store. Implementation follows `ROADMAP.md`: it lists the steps in order, what each step must deliver and when it counts as done, and its section «Состояние» shows which steps are finished. One step is one working session. Service code appears under `services/` as steps are completed.
 
-This directory is the repository root (origin `Media-Storage/System_architecture`; the name predates the move of the root). The design lives in two files:
+This directory is the repository root (origin `Anton-2228/Media-vault` on GitHub). The design lives in two files:
 
 - `docs/Initial_desctiption_system.txt` is the specification, written in Russian. It is the source of truth for every design decision. The typo in the filename is its real name.
 - `services/likec4/architecture/media-vault.c4` is a LikeC4 model of the same design. Its element and relationship descriptions restate the spec in short form.
