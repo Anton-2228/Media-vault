@@ -25,10 +25,10 @@ def register_error_handlers(app: FastAPI) -> None:
             "primitive refused", extra={"operation_id": error.operation_id, "reason": error.reason}
         )
         operation = error.operation.model_dump(mode="json") if error.operation else None
-        return JSONResponse(
-            {"code": "refused", "reason": error.reason, "operation": operation},
-            status.HTTP_409_CONFLICT,
-        )
+        body = {"code": "refused", "reason": error.reason, "operation": operation}
+        if error.conflicts is not None:
+            body["conflicts"] = error.conflicts.model_dump(mode="json")
+        return JSONResponse(body, status.HTTP_409_CONFLICT)
 
     @app.exception_handler(DatabaseUnavailableError)
     async def storage_unavailable(

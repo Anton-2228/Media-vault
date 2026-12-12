@@ -1,7 +1,7 @@
 from enum import StrEnum
 from uuid import UUID
 
-from wrapper.database.dto import OperationDTO
+from wrapper.database.dto import CreationConflicts, OperationDTO
 
 
 class RefusalReason(StrEnum):
@@ -10,6 +10,9 @@ class RefusalReason(StrEnum):
     VERSION_MISMATCH = "version_mismatch"
     NUMBER_NOT_NEXT = "number_not_next"
     STEP_ID_TAKEN = "step_id_taken"
+    ID_NOT_ISSUED = "id_not_issued"
+    CONFLICTS = "conflicts"
+    TRANSITION_NOT_ALLOWED = "transition_not_allowed"
 
 
 class DatabaseUnavailableError(Exception):
@@ -26,13 +29,19 @@ class PrimitiveRefusedError(Exception):
     """Примитив ничего не сделал, потому что его условие не выполнено.
 
     `operation` — фактическая операция, по которой вызывающий действует дальше. None, если
-    вызывающему ее видеть нельзя (id принадлежит операции другого сервиса-пользователя).
+    вызывающему ее видеть нельзя (id принадлежит операции другого сервиса-пользователя) или
+    ее нет (создание отклонено). `conflicts` перечисляет причины отказа в создании операции.
     """
 
     def __init__(
-        self, operation_id: UUID, reason: RefusalReason, operation: OperationDTO | None
+        self,
+        operation_id: UUID,
+        reason: RefusalReason,
+        operation: OperationDTO | None,
+        conflicts: CreationConflicts | None = None,
     ) -> None:
         super().__init__(f"operation {operation_id}: {reason}")
         self.operation_id = operation_id
         self.reason = reason
         self.operation = operation
+        self.conflicts = conflicts

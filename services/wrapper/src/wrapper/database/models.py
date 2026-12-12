@@ -2,7 +2,16 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, MetaData, Text, UniqueConstraint, func, text
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    MetaData,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -49,3 +58,68 @@ class StepModel(Base):
     number: Mapped[int]
     data: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class IssuedIdModel(Base):
+    """Id изменяющей операции, выданный заранее. Удаляется, когда операция с ним создана."""
+
+    __tablename__ = "issued_operation_ids"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    client_id: Mapped[UUID]
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class NameReservationModel(Base):
+    """Имя занято операцией, пока она жива. Ключ тот же, что уникальный ключ индекса."""
+
+    __tablename__ = "name_reservations"
+
+    source: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    operation_id: Mapped[UUID] = mapped_column(ForeignKey("operations.id"))
+
+
+class FileLockModel(Base):
+    """Над файлом идет изменяющая операция. К блокировке сервиса-пользователя не относится."""
+
+    __tablename__ = "file_locks"
+
+    file_id: Mapped[UUID] = mapped_column(primary_key=True)
+    operation_id: Mapped[UUID] = mapped_column(ForeignKey("operations.id"))
+
+
+class IndexEntryModel(Base):
+    """Индексная запись: часть метаинформации из json, нужная фильтрам и поиску по id."""
+
+    __tablename__ = "metadata_index"
+    __table_args__ = (UniqueConstraint("source", "name"),)
+
+    file_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
+    extension: Mapped[str] = mapped_column(Text)
+    file_path: Mapped[str] = mapped_column(Text)
+    metadata_path: Mapped[str] = mapped_column(Text)
+    size: Mapped[int] = mapped_column(BigInteger)
+    sha256: Mapped[str] = mapped_column(Text)
+    added_by: Mapped[UUID]
+    modified_by: Mapped[UUID]
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    modified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class HistoryEntryModel(Base):
+    """Строка истории изменений файла, по одной на запись истории в его json."""
+
+    __tablename__ = "file_history"
+
+    # История выводится из json и без индексной записи смысла не имеет.
+    file_id: Mapped[UUID] = mapped_column(
+        ForeignKey("metadata_index.file_id", ondelete="CASCADE"), primary_key=True
+    )
+    # Без внешнего ключа: после сканирования хранилища операций из истории в базе нет.
+    operation_id: Mapped[UUID] = mapped_column(primary_key=True)
+    change_type: Mapped[str] = mapped_column(Text)
+    client_id: Mapped[UUID]
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

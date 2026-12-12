@@ -1,7 +1,7 @@
 import uuid
 
 import pytest
-from conftest import new_operation
+from conftest import issue, new_operation, walk
 from fastapi.testclient import TestClient
 from race import ATTEMPTS, race
 
@@ -94,15 +94,71 @@ def test_of_two_concurrent_transitions_exactly_one_passes(client: TestClient, op
     assert client.get(f"/operations/{operation['id']}").json() == passed.json()
 
 
-def test_transition_with_a_stale_version_is_refused(client: TestClient, operation: dict):
-    transition(client, operation["id"], "created", 1, "uploading")
-    back = transition(client, operation["id"], "uploading", 2, "created").json()
-
-    # Состояние снова совпадает, но версия прочитана до двух переходов.
-    response = transition(client, operation["id"], "created", 1, "uploading")
+@pytest.mark.parametrize("version", [0, 2])
+def test_transition_with_another_version_is_refused(
+    client: TestClient, operation: dict, version: int
+):
+    response = transition(client, operation["id"], "created", version, "uploading")
 
     assert response.status_code == 409
-    assert response.json() == {"code": "refused", "reason": "version_mismatch", "operation": back}
+    assert response.json() == {
+        "code": "refused",
+        "reason": "version_mismatch",
+        "operation": operation,
+    }
+
+
+@pytest.mark.parametrize(
+    ("type", "path"),
+    [
+        ("upload", ["uploading", "processing", "processed", "completed"]),
+        ("replace", ["uploading", "rolling_back", "steps_rolled_back", "rolled_back"]),
+        ("metadata_change", ["processing", "processing_failed", "rolling_back", "rolled_back"]),
+        ("delete", ["rolling_back", "needs_intervention"]),
+        ("download", ["completed"]),
+        ("metadata_query", ["failed"]),
+        ("source_listing", ["needs_intervention"]),
+    ],
+)
+def test_operation_walks_the_paths_of_its_type(client: TestClient, type: str, path: list[str]):
+    body = new_operation(type=type)
+    issue(client, body)
+    operation = client.post("/operations", json=body).json()
+
+    assert walk(client, operation, *path)["state"] == path[-1]
+
+
+@pytest.mark.parametrize(
+    ("type", "path", "new_state"),
+    [
+        # Загрузка не минует передачу файла, изменение метаинформации в нее не входит.
+        ("upload", [], "processing"),
+        ("metadata_change", [], "uploading"),
+        ("metadata_query", [], "rolling_back"),
+        ("upload", [], "failed"),
+        # Назад и из конечного состояния переходов нет.
+        ("upload", ["uploading"], "created"),
+        ("download", ["completed"], "needs_intervention"),
+        ("delete", ["processing"], "rolling_back"),
+    ],
+)
+def test_transition_outside_the_state_machine_is_refused(
+    client: TestClient, type: str, path: list[str], new_state: str
+):
+    body = new_operation(type=type)
+    issue(client, body)
+    operation = walk(client, client.post("/operations", json=body).json(), *path)
+
+    response = transition(
+        client, operation["id"], operation["state"], operation["version"], new_state
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "code": "refused",
+        "reason": "transition_not_allowed",
+        "operation": operation,
+    }
 
 
 def test_transition_of_an_unknown_operation_is_not_found(client: TestClient):
@@ -115,3 +171,14 @@ def test_malformed_request_is_neither_a_refusal_nor_unavailability(client: TestC
     response = client.post("/operations", json=new_operation(type="no such type"))
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("final_state", ["completed", "rolled_back"])
+def test_transition_cannot_bypass_completion_and_rollback(
+    client: TestClient, operation: dict, final_state: str
+):
+    """Иначе операция в конечном состоянии навсегда держала бы свои имена и файлы."""
+    response = transition(client, operation["id"], "created", 1, final_state)
+
+    assert response.status_code == 422
+    assert client.get(f"/operations/{operation['id']}").json() == operation

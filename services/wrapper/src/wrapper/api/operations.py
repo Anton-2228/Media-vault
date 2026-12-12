@@ -4,8 +4,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response, status
 
-from wrapper.api.schemas import AddStepRequest, CreateOperationRequest, TransitionRequest
-from wrapper.database.dto import OperationDTO, StepDTO
+from wrapper.api.schemas import (
+    AddStepRequest,
+    CompareAndSetRequest,
+    CreateOperationRequest,
+    IssueIdRequest,
+    TransitionRequest,
+)
+from wrapper.database.dto import IssuedIdDTO, OperationDTO, StepDTO
 from wrapper.database.interface import Database
 
 logger = logging.getLogger(__name__)
@@ -19,6 +25,28 @@ def get_database(request: Request) -> Database:
 DatabaseDependency = Annotated[Database, Depends(get_database)]
 
 
+@router.post("/issued-ids")
+async def issue_operation_id(
+    body: IssueIdRequest, database: DatabaseDependency, response: Response
+) -> IssuedIdDTO:
+    issued, created = await database.issue_operation_id(
+        operation_id=body.id, client_id=body.client_id, expires_at=body.expires_at
+    )
+    if created:
+        response.status_code = status.HTTP_201_CREATED
+        logger.info(
+            "operation id issued", extra={"operation_id": issued.id, "client_id": issued.client_id}
+        )
+    return issued
+
+
+@router.post("/issued-ids/delete-expired")
+async def delete_expired_operation_ids(database: DatabaseDependency) -> dict[str, int]:
+    deleted = await database.delete_expired_operation_ids()
+    logger.info("expired operation ids deleted", extra={"deleted": deleted})
+    return {"deleted": deleted}
+
+
 @router.post("/operations")
 async def create_operation(
     body: CreateOperationRequest, database: DatabaseDependency, response: Response
@@ -30,6 +58,9 @@ async def create_operation(
         client_id=body.client_id,
         client_name=body.client_name,
         deadline=body.deadline,
+        reserve_names=body.reserve_names,
+        lock_new_files=body.lock_new_files,
+        lock_existing_files=body.lock_existing_files,
     )
     if created:
         response.status_code = status.HTTP_201_CREATED
@@ -69,6 +100,40 @@ async def transition(
         },
     )
     return operation
+
+
+@router.post("/operations/{operation_id}/complete")
+async def complete_operation(
+    operation_id: UUID, body: CompareAndSetRequest, database: DatabaseDependency
+) -> OperationDTO:
+    operation = await database.complete_operation(
+        operation_id, expected_state=body.expected_state, expected_version=body.expected_version
+    )
+    _log_finish(operation, body.expected_state)
+    return operation
+
+
+@router.post("/operations/{operation_id}/roll-back")
+async def roll_back_operation(
+    operation_id: UUID, body: CompareAndSetRequest, database: DatabaseDependency
+) -> OperationDTO:
+    operation = await database.roll_back_operation(
+        operation_id, expected_state=body.expected_state, expected_version=body.expected_version
+    )
+    _log_finish(operation, body.expected_state)
+    return operation
+
+
+def _log_finish(operation: OperationDTO, from_state: str) -> None:
+    logger.info(
+        "operation finished, reservations and locks released",
+        extra={
+            "operation_id": operation.id,
+            "client_id": operation.client_id,
+            "from_state": from_state,
+            "to_state": operation.state,
+        },
+    )
 
 
 @router.get("/operations/{operation_id}/steps")

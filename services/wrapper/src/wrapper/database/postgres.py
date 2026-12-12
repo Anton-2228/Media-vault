@@ -1,16 +1,24 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from wrapper.database.dto import OperationDTO, OperationState, OperationType, StepDTO
+from wrapper.database.dto import (
+    CreationConflicts,
+    FileName,
+    IssuedIdDTO,
+    OperationDTO,
+    OperationState,
+    OperationType,
+    StepDTO,
+)
 from wrapper.database.errors import (
     DatabaseUnavailableError,
     OperationNotFoundError,
@@ -18,8 +26,16 @@ from wrapper.database.errors import (
     RefusalReason,
 )
 from wrapper.database.interface import Database
-from wrapper.database.mappers import OperationMapper, StepMapper
-from wrapper.database.models import OperationModel, StepModel
+from wrapper.database.mappers import IssuedIdMapper, OperationMapper, StepMapper
+from wrapper.database.models import (
+    FileLockModel,
+    IndexEntryModel,
+    IssuedIdModel,
+    NameReservationModel,
+    OperationModel,
+    StepModel,
+)
+from wrapper.database.state_machine import allowed_types
 
 
 class PostgresDatabase(Database):
@@ -44,6 +60,30 @@ class PostgresDatabase(Database):
         except (OperationalError, InterfaceError, PoolTimeoutError) as error:
             raise DatabaseUnavailableError(str(error)) from error
 
+    async def issue_operation_id(
+        self, *, operation_id: UUID, client_id: UUID, expires_at: datetime
+    ) -> tuple[IssuedIdDTO, bool]:
+        statement = (
+            insert(IssuedIdModel)
+            .values(id=operation_id, client_id=client_id, expires_at=expires_at)
+            .on_conflict_do_nothing(index_elements=[IssuedIdModel.id])
+            .returning(IssuedIdModel)
+        )
+        async with self._transaction() as session:
+            issued = (await session.scalars(statement)).one_or_none()
+            if issued is not None:
+                return IssuedIdMapper.to_dto(issued), True
+            # None: между вставкой и чтением id успела израсходовать созданная операция.
+            existing = await session.get(IssuedIdModel, operation_id)
+            if existing is None or existing.client_id != client_id:
+                raise PrimitiveRefusedError(operation_id, RefusalReason.ID_TAKEN, None)
+            return IssuedIdMapper.to_dto(existing), False
+
+    async def delete_expired_operation_ids(self) -> int:
+        statement = delete(IssuedIdModel).where(IssuedIdModel.expires_at <= func.now())
+        async with self._transaction() as session:
+            return (await session.execute(statement)).rowcount
+
     async def create_operation(
         self,
         *,
@@ -53,6 +93,9 @@ class PostgresDatabase(Database):
         client_id: UUID,
         client_name: str,
         deadline: datetime,
+        reserve_names: Collection[FileName] = (),
+        lock_new_files: Collection[UUID] = (),
+        lock_existing_files: Collection[UUID] = (),
     ) -> tuple[OperationDTO, bool]:
         statement = (
             insert(OperationModel)
@@ -69,18 +112,126 @@ class PostgresDatabase(Database):
             .on_conflict_do_nothing(index_elements=[OperationModel.id])
             .returning(OperationModel)
         )
+        # Исключение внутри транзакции откатывает ее целиком: при отказе не остается ни
+        # операции, ни резервирований, ни блокировок, а выданный id возвращается в таблицу.
         async with self._transaction() as session:
+            # Операция вставляется первой: одновременный повтор ждет на ее ключе и затем
+            # возвращает созданную, а не упирается в уже израсходованный id.
             created = (await session.scalars(statement)).one_or_none()
-            if created is not None:
-                return OperationMapper.to_dto(created), True
-            existing = (
-                await session.scalars(
-                    select(OperationModel).where(OperationModel.id == operation_id)
+            if created is None:
+                existing = (
+                    await session.scalars(
+                        select(OperationModel).where(OperationModel.id == operation_id)
+                    )
+                ).one()
+                if existing.client_id != client_id:
+                    raise PrimitiveRefusedError(operation_id, RefusalReason.ID_TAKEN, None)
+                return OperationMapper.to_dto(existing), False
+
+            if type.mutating and not await self._consume_issued_id(
+                session, operation_id, client_id
+            ):
+                raise PrimitiveRefusedError(operation_id, RefusalReason.ID_NOT_ISSUED, None)
+
+            conflicts = await self._occupy(
+                session,
+                operation_id,
+                set(reserve_names),
+                set(lock_new_files) | set(lock_existing_files),
+                set(lock_existing_files),
+            )
+            if conflicts.names_taken or conflicts.files_locked or conflicts.files_not_found:
+                raise PrimitiveRefusedError(operation_id, RefusalReason.CONFLICTS, None, conflicts)
+            return OperationMapper.to_dto(created), True
+
+    @staticmethod
+    async def _consume_issued_id(
+        session: AsyncSession, operation_id: UUID, client_id: UUID
+    ) -> bool:
+        consumed = await session.scalar(
+            delete(IssuedIdModel)
+            .where(
+                IssuedIdModel.id == operation_id,
+                IssuedIdModel.client_id == client_id,
+                IssuedIdModel.expires_at > func.now(),
+            )
+            .returning(IssuedIdModel.id)
+        )
+        return consumed is not None
+
+    @staticmethod
+    async def _occupy(
+        session: AsyncSession,
+        operation_id: UUID,
+        names: set[FileName],
+        files: set[UUID],
+        existing_files: set[UUID],
+    ) -> CreationConflicts:
+        """Вставить резервирования и блокировки, затем проверить их по индексу.
+
+        Занятая строка не прерывает вставку, а пропускается, поэтому в ответ попадают все
+        конфликты сразу. Строки вставляются в отсортированном порядке: две операции над
+        пересекающимися наборами ждут друг друга в одном порядке и не попадают во взаимную
+        блокировку.
+        """
+        reserved: set[FileName] = set()
+        if names:
+            rows = await session.execute(
+                insert(NameReservationModel)
+                .values(
+                    [
+                        {"source": name.source, "name": name.name, "operation_id": operation_id}
+                        for name in sorted(names, key=lambda name: (name.source, name.name))
+                    ]
                 )
-            ).one()
-            if existing.client_id != client_id:
-                raise PrimitiveRefusedError(operation_id, RefusalReason.ID_TAKEN, None)
-            return OperationMapper.to_dto(existing), False
+                .on_conflict_do_nothing()
+                .returning(NameReservationModel.source, NameReservationModel.name)
+            )
+            reserved = {FileName(source=source, name=name) for source, name in rows}
+
+        locked: set[UUID] = set()
+        if files:
+            locked = set(
+                await session.scalars(
+                    insert(FileLockModel)
+                    .values(
+                        [
+                            {"file_id": file_id, "operation_id": operation_id}
+                            for file_id in sorted(files)
+                        ]
+                    )
+                    .on_conflict_do_nothing()
+                    .returning(FileLockModel.file_id)
+                )
+            )
+
+        # Проверки по индексу идут после вставок, а не до них (раздел «ОПЕРАЦИИ»): имя
+        # попадает в индекс только у операции, которая держит его резервирование, а
+        # индексную запись удаляет только операция, которая держит блокировку файла.
+        indexed_names = {
+            FileName(source=source, name=name)
+            for source, name in await session.execute(
+                select(IndexEntryModel.source, IndexEntryModel.name).where(
+                    tuple_(IndexEntryModel.source, IndexEntryModel.name).in_(
+                        [(name.source, name.name) for name in reserved]
+                    )
+                )
+            )
+        }
+        indexed_files = set(
+            await session.scalars(
+                select(IndexEntryModel.file_id).where(
+                    IndexEntryModel.file_id.in_(existing_files & locked)
+                )
+            )
+        )
+        return CreationConflicts(
+            names_taken=sorted(
+                (names - reserved) | indexed_names, key=lambda name: (name.source, name.name)
+            ),
+            files_locked=sorted(files - locked),
+            files_not_found=sorted((existing_files & locked) - indexed_files),
+        )
 
     async def get_operation(self, operation_id: UUID) -> OperationDTO:
         async with self._transaction() as session:
@@ -104,12 +255,56 @@ class PostgresDatabase(Database):
         expected_version: int,
         new_state: OperationState,
     ) -> OperationDTO:
+        async with self._transaction() as session:
+            return await self._compare_and_set(
+                session, operation_id, expected_state, expected_version, new_state
+            )
+
+    async def complete_operation(
+        self, operation_id: UUID, *, expected_state: OperationState, expected_version: int
+    ) -> OperationDTO:
+        return await self._finish(
+            operation_id, expected_state, expected_version, OperationState.COMPLETED
+        )
+
+    async def roll_back_operation(
+        self, operation_id: UUID, *, expected_state: OperationState, expected_version: int
+    ) -> OperationDTO:
+        return await self._finish(
+            operation_id, expected_state, expected_version, OperationState.ROLLED_BACK
+        )
+
+    async def _finish(
+        self,
+        operation_id: UUID,
+        expected_state: OperationState,
+        expected_version: int,
+        new_state: OperationState,
+    ) -> OperationDTO:
+        """Перевести операцию в конечное состояние и снять ее резервирования и блокировки."""
+        async with self._transaction() as session:
+            operation = await self._compare_and_set(
+                session, operation_id, expected_state, expected_version, new_state
+            )
+            for model in (NameReservationModel, FileLockModel):
+                await session.execute(delete(model).where(model.operation_id == operation_id))
+            return operation
+
+    async def _compare_and_set(
+        self,
+        session: AsyncSession,
+        operation_id: UUID,
+        expected_state: OperationState,
+        expected_version: int,
+        new_state: OperationState,
+    ) -> OperationDTO:
         statement = (
             update(OperationModel)
             .where(
                 OperationModel.id == operation_id,
                 OperationModel.state == expected_state,
                 OperationModel.version == expected_version,
+                OperationModel.type.in_(allowed_types(expected_state, new_state)),
             )
             .values(
                 state=new_state,
@@ -118,17 +313,18 @@ class PostgresDatabase(Database):
             )
             .returning(OperationModel)
         )
-        async with self._transaction() as session:
-            updated = (await session.scalars(statement)).one_or_none()
-            if updated is not None:
-                return OperationMapper.to_dto(updated)
-            actual = OperationMapper.to_dto(await self._get(session, operation_id))
-            reason = (
-                RefusalReason.STATE_MISMATCH
-                if actual.state != expected_state
-                else RefusalReason.VERSION_MISMATCH
-            )
-            raise PrimitiveRefusedError(operation_id, reason, actual)
+        updated = (await session.scalars(statement)).one_or_none()
+        if updated is not None:
+            return OperationMapper.to_dto(updated)
+        actual = OperationMapper.to_dto(await self._get(session, operation_id))
+        # Недопустимый переход — ошибка вызывающего при любом состоянии, поэтому он первым.
+        if actual.type not in allowed_types(expected_state, new_state):
+            reason = RefusalReason.TRANSITION_NOT_ALLOWED
+        elif actual.state != expected_state:
+            reason = RefusalReason.STATE_MISMATCH
+        else:
+            reason = RefusalReason.VERSION_MISMATCH
+        raise PrimitiveRefusedError(operation_id, reason, actual)
 
     async def add_step(
         self,

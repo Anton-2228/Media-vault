@@ -38,9 +38,10 @@ def client(database_url: str) -> Iterator[TestClient]:
 
 
 def new_operation(**overrides: object) -> dict:
+    """Тело создания операции. Тип по умолчанию — чтение: ему не нужен выданный id."""
     return {
         "id": str(uuid.uuid4()),
-        "type": "upload",
+        "type": "metadata_query",
         "params": {"source": "telegram/chat", "name": "photo.jpg"},
         "client_id": str(uuid.uuid4()),
         "client_name": "telegram-collector",
@@ -48,9 +49,34 @@ def new_operation(**overrides: object) -> dict:
     } | overrides
 
 
+def issue(client: TestClient, body: dict, expires_at: str = "2030-01-01T00:00:00Z"):
+    """Выдать id из тела создания тому же сервису-пользователю."""
+    return client.post(
+        "/issued-ids",
+        json={"id": body["id"], "client_id": body["client_id"], "expires_at": expires_at},
+    )
+
+
+def walk(client: TestClient, operation: dict, *states: str) -> dict:
+    """Провести операцию по состояниям. В конечные ведут примитивы завершения и отката."""
+    endpoints = {"completed": "complete", "rolled_back": "roll-back"}
+    for state in states:
+        path = endpoints.get(state, "transition")
+        response = client.post(
+            f"/operations/{operation['id']}/{path}",
+            json={"expected_state": operation["state"], "expected_version": operation["version"]}
+            | ({"new_state": state} if path == "transition" else {}),
+        )
+        assert response.status_code == 200, response.json()
+        operation = response.json()
+    return operation
+
+
 @pytest.fixture
 def operation(client: TestClient) -> dict:
-    """Операция в состоянии `created`, версия 1, шагов нет."""
-    response = client.post("/operations", json=new_operation())
+    """Загрузка в состоянии `created`, версия 1, без шагов, резервирований и блокировок."""
+    body = new_operation(type="upload")
+    assert issue(client, body).status_code == 201
+    response = client.post("/operations", json=body)
     assert response.status_code == 201
     return response.json()
