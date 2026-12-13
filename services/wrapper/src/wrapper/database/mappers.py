@@ -6,6 +6,7 @@ from wrapper.database.dto import (
     NameReservationDTO,
     OperationDTO,
     StepDTO,
+    TokenDTO,
 )
 from wrapper.database.models import (
     FileLockModel,
@@ -15,6 +16,7 @@ from wrapper.database.models import (
     NameReservationModel,
     OperationModel,
     StepModel,
+    TokenModel,
 )
 
 
@@ -46,6 +48,12 @@ class FileLockMapper:
     @staticmethod
     def to_dto(model: FileLockModel) -> FileLockDTO:
         return FileLockDTO.model_validate(model)
+
+
+class TokenMapper:
+    @staticmethod
+    def to_dto(model: TokenModel) -> TokenDTO:
+        return TokenDTO.model_validate(model)
 
 
 class IndexEntryMapper:

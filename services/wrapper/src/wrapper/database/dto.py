@@ -95,6 +95,13 @@ class FileLockDTO(BaseModel):
     operation_id: UUID
 
 
+class TokenDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    token_hash: str
+    operation_id: UUID
+
+
 class IndexEntryDTO(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

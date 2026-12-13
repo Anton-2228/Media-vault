@@ -1,3 +1,4 @@
+import hashlib
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -37,6 +38,7 @@ from wrapper.database.models import (
     NameReservationModel,
     OperationModel,
     StepModel,
+    TokenModel,
 )
 from wrapper.database.state_machine import allowed_types
 
@@ -289,7 +291,10 @@ class PostgresDatabase(Database):
             operation = await self._compare_and_set(
                 session, operation_id, expected_state, expected_version, new_state
             )
-            for model in (NameReservationModel, FileLockModel):
+            released = [NameReservationModel, FileLockModel]
+            if new_state == OperationState.ROLLED_BACK:
+                released.append(TokenModel)  # примитив 6 еще и аннулирует токены
+            for model in released:
                 await session.execute(delete(model).where(model.operation_id == operation_id))
             return operation
 
@@ -300,7 +305,9 @@ class PostgresDatabase(Database):
         expected_state: OperationState,
         expected_version: int,
         new_state: OperationState,
+        deadline: datetime | None = None,
     ) -> OperationDTO:
+        """Compare-and-set состояния. `deadline`, если задан, записывается тем же запросом."""
         statement = (
             update(OperationModel)
             .where(
@@ -313,6 +320,7 @@ class PostgresDatabase(Database):
                 state=new_state,
                 version=OperationModel.version + 1,
                 state_changed_at=func.now(),
+                **({"deadline": deadline} if deadline is not None else {}),
             )
             .returning(OperationModel)
         )
@@ -341,6 +349,54 @@ class PostgresDatabase(Database):
         async with self._transaction() as session:
             operation = await self._lock(session, operation_id)
             return await self._add_step(session, operation, step_id, number, expected_state, data)
+
+    async def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
+        async with self._transaction() as session:
+            # Блокировка строки операции: замена не разминется ни с проверкой токена, ни с
+            # переводом состояния. Строки берутся в том же порядке, что и в start_upload.
+            operation = await self._lock(session, operation_id)
+            if operation.state != OperationState.CREATED:
+                raise PrimitiveRefusedError(operation_id, RefusalReason.STATE_MISMATCH, operation)
+            await session.execute(delete(TokenModel).where(TokenModel.operation_id == operation_id))
+            if tokens:
+                await session.execute(
+                    insert(TokenModel).values(
+                        [
+                            {"token_hash": _token_hash(token), "operation_id": operation_id}
+                            for token in set(tokens)
+                        ]
+                    )
+                )
+
+    async def start_upload(self, token: str, *, deadline: datetime) -> OperationDTO:
+        token_hash = _token_hash(token)
+        async with self._transaction() as session:
+            operation_id = await session.scalar(
+                select(TokenModel.operation_id).where(TokenModel.token_hash == token_hash)
+            )
+            if operation_id is None:
+                raise PrimitiveRefusedError(None, RefusalReason.TOKEN_NOT_FOUND, None)
+            # Сначала строка операции, потом строка токена: тот же порядок, что в replace_tokens
+            # и при откате, поэтому взаимной блокировки нет.
+            locked = await self._lock(session, operation_id)
+            operation = await self._compare_and_set(
+                session,
+                operation_id,
+                OperationState.CREATED,
+                locked.version,
+                OperationState.UPLOADING,
+                deadline,
+            )
+            # Токен, который после чтения выше израсходовала другая проверка или заменил
+            # примитив 9, удалить уже нельзя: отказ откатывает и перевод.
+            used = await session.scalar(
+                delete(TokenModel)
+                .where(TokenModel.token_hash == token_hash, TokenModel.operation_id == operation_id)
+                .returning(TokenModel.token_hash)
+            )
+            if used is None:
+                raise PrimitiveRefusedError(None, RefusalReason.TOKEN_NOT_FOUND, None)
+            return operation
 
     async def check_file_action(
         self, operation_id: UUID, *, expected_state: OperationState, step_number: int | None
@@ -487,3 +543,8 @@ class PostgresDatabase(Database):
         if operation is None:
             raise OperationNotFoundError(operation_id)
         return operation
+
+
+def _token_hash(token: str) -> str:
+    # Токен — случайная строка большой длины, поэтому соль не нужна.
+    return hashlib.sha256(token.encode()).hexdigest()

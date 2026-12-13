@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     storage_backend: Literal["local"] = "local"
     # Корень хранилища на локальном диске. Сервис его не создает: без корня хранилище недоступно.
     storage_root: Path
+    # Сервис доступа к файлам, которому обертка сообщает результат передачи.
+    access_url: str = "http://access:8000"
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"

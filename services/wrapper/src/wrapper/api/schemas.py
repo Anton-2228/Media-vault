@@ -1,10 +1,18 @@
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from wrapper.database.dto import FileName, IndexEntryDTO, OperationState, OperationType
-from wrapper.storage.interface import TOP_LEVEL_DIRECTORIES
+from wrapper.storage.interface import TEMP, TOP_LEVEL_DIRECTORIES
 
 
 def _inside_layout(path: str) -> str:
@@ -67,6 +75,43 @@ class AddStepRequest(BaseModel):
     number: int = Field(ge=1)
     expected_state: OperationState
     data: dict[str, Any] = {}
+
+
+class ReplaceTokensRequest(BaseModel):
+    tokens: list[Annotated[str, Field(min_length=1)]]
+
+
+class StartUploadRequest(BaseModel):
+    token: str = Field(min_length=1)
+    # Крайний срок состояния `uploading`: его считает сервис доступа к файлам.
+    deadline: AwareDatetime
+
+
+class UploadHeaders(BaseModel):
+    """Заголовки, которые gateway ставит по ответу сервиса доступа на проверку токена.
+
+    Значения берутся из операции; от сервиса-пользователя приходят только токен и тело.
+    """
+
+    x_operation_id: UUID
+    x_transfer_action: Literal["upload"]
+    # Путь в percent-кодировке UTF-8: в заголовке допустим только ASCII, а имя файла — нет.
+    x_transfer_path: str
+    x_transfer_size: int = Field(ge=0)
+    x_transfer_sha256: str = Field(pattern="^[0-9a-fA-F]{64}$")
+
+    @field_validator("x_transfer_path")
+    @classmethod
+    def decode_path(cls, path: str) -> str:
+        return _inside_layout(unquote(path, errors="strict"))
+
+    @model_validator(mode="after")
+    def path_of_this_operation(self) -> UploadHeaders:
+        # Временный файл — temp/<id операции>/<имя>: другой путь — ошибка конфигурации.
+        parts = self.x_transfer_path.split("/")
+        if len(parts) != 3 or parts[:2] != [TEMP, str(self.x_operation_id)]:
+            raise ValueError("upload path must be temp/<operation id>/<file name>")
+        return self
 
 
 class FileActionRequest(BaseModel):

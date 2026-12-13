@@ -4,7 +4,7 @@ from pathlib import Path
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from conftest import POSTGRES_IMAGE, migrate, new_operation
+from conftest import POSTGRES_IMAGE, RecordingReporter, migrate, new_operation
 from fastapi.testclient import TestClient
 from sqlalchemy import NullPool, create_engine
 from testcontainers.community.postgres import PostgresContainer
@@ -19,7 +19,9 @@ from wrapper.storage.local import LocalDiskStorage
 def test_stopped_database_gives_storage_unavailable(tmp_path: Path):
     postgres = PostgresContainer(POSTGRES_IMAGE, driver="psycopg").start()
     database = PostgresDatabase(postgres.get_connection_url(), connect_timeout=2)
-    with TestClient(create_app(database, LocalDiskStorage(tmp_path))) as client:
+    with TestClient(
+        create_app(database, LocalDiskStorage(tmp_path), RecordingReporter())
+    ) as client:
         try:
             migrate(postgres.get_connection_url())
             body = new_operation()

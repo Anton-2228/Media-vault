@@ -14,6 +14,7 @@ class RefusalReason(StrEnum):
     CONFLICTS = "conflicts"
     TRANSITION_NOT_ALLOWED = "transition_not_allowed"
     NAME_TAKEN = "name_taken"
+    TOKEN_NOT_FOUND = "token_not_found"
 
 
 class DatabaseUnavailableError(Exception):
@@ -31,12 +32,14 @@ class PrimitiveRefusedError(Exception):
 
     `operation` — фактическая операция, по которой вызывающий действует дальше. None, если
     вызывающему ее видеть нельзя (id принадлежит операции другого сервиса-пользователя) или
-    ее нет (создание отклонено). `conflicts` перечисляет причины отказа в создании операции.
+    ее нет (создание отклонено). `operation_id` и `operation` равны None, если по запросу
+    операцию не найти (неизвестный токен). `conflicts` перечисляет причины отказа в создании
+    операции.
     """
 
     def __init__(
         self,
-        operation_id: UUID,
+        operation_id: UUID | None,
         reason: RefusalReason,
         operation: OperationDTO | None,
         conflicts: CreationConflicts | None = None,

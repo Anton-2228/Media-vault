@@ -1,13 +1,19 @@
 import time
 
 from fastapi import Response
-from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 REQUEST_DURATION = Histogram(
     "http_request_duration_seconds",
     "Duration of HTTP requests. The _count series is the number of requests.",
     ["method", "endpoint", "status"],
+)
+# Передачи файлов: `action` — upload (скачивание добавит шаг 3.2), `result` — completed или
+# aborted. Оборванные передачи — ряд с result="aborted".
+TRANSFERS = Counter("file_transfers_total", "File transfers by result.", ["action", "result"])
+TRANSFER_BYTES = Counter(
+    "file_transfer_bytes_total", "Bytes received or sent in file transfers.", ["action"]
 )
 
 

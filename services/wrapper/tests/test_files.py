@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from conftest import walk
+from conftest import RecordingReporter, walk
 from fastapi.testclient import TestClient
 
 from wrapper.database.postgres import PostgresDatabase
@@ -192,7 +192,9 @@ def test_unavailable_file_storage_gives_storage_unavailable(
     database_url: str, tmp_path: Path, operation: dict
 ):
     storage = LocalDiskStorage(tmp_path / "not-mounted")
-    with TestClient(create_app(PostgresDatabase(database_url), storage)) as client:
+    with TestClient(
+        create_app(PostgresDatabase(database_url), storage, RecordingReporter())
+    ) as client:
         responses = [
             action(client, operation, "write-json", path=paths(operation)["json"], content={}),
             client.post("/storage/file-info", json={"path": paths(operation)["file"]}),

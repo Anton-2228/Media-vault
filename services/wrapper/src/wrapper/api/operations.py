@@ -9,6 +9,8 @@ from wrapper.api.schemas import (
     CompareAndSetRequest,
     CreateOperationRequest,
     IssueIdRequest,
+    ReplaceTokensRequest,
+    StartUploadRequest,
     TransitionRequest,
 )
 from wrapper.database.dto import IssuedIdDTO, OperationDTO, StepDTO
@@ -126,6 +128,32 @@ def _log_finish(operation: OperationDTO, from_state: str) -> None:
             "to_state": operation.state,
         },
     )
+
+
+@router.put("/operations/{operation_id}/tokens", status_code=status.HTTP_204_NO_CONTENT)
+async def replace_tokens(
+    operation_id: UUID, body: ReplaceTokensRequest, database: DatabaseDependency
+) -> None:
+    await database.replace_tokens(operation_id, body.tokens)
+    # Сами токены в лог не попадают.
+    logger.info(
+        "one-time tokens replaced", extra={"operation_id": operation_id, "count": len(body.tokens)}
+    )
+
+
+@router.post("/tokens/start-upload")
+async def start_upload(body: StartUploadRequest, database: DatabaseDependency) -> OperationDTO:
+    operation = await database.start_upload(body.token, deadline=body.deadline)
+    logger.info(
+        "upload token used, operation state changed",
+        extra={
+            "operation_id": operation.id,
+            "client_id": operation.client_id,
+            "from_state": "created",
+            "to_state": operation.state,
+        },
+    )
+    return operation
 
 
 @router.get("/operations/{operation_id}/steps")

@@ -8,6 +8,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 from testcontainers.community.postgres import PostgresContainer
 
+from wrapper.access_client import AbortReason, TransferAction, TransferReporter, TransferResult
 from wrapper.database.postgres import PostgresDatabase
 from wrapper.main import create_app
 from wrapper.storage.local import LocalDiskStorage
@@ -36,11 +37,43 @@ def storage_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("storage")
 
 
+class RecordingReporter(TransferReporter):
+    """Заглушка сервиса доступа к файлам: запоминает сообщения о результате передачи."""
+
+    def __init__(self) -> None:
+        self.messages: list[
+            tuple[uuid.UUID, TransferAction, TransferResult, AbortReason | None]
+        ] = []
+
+    async def report(
+        self,
+        operation_id: uuid.UUID,
+        action: TransferAction,
+        result: TransferResult,
+        reason: AbortReason | None = None,
+    ) -> None:
+        self.messages.append((operation_id, action, result, reason))
+
+    async def close(self) -> None:
+        pass
+
+    def about(self, operation_id: uuid.UUID | str) -> list[tuple]:
+        """Сообщения об одной операции: заглушка общая на все тесты."""
+        return [message for message in self.messages if str(message[0]) == str(operation_id)]
+
+
 @pytest.fixture(scope="session")
-def client(database_url: str, storage_root: Path) -> Iterator[TestClient]:
+def reporter() -> RecordingReporter:
+    return RecordingReporter()
+
+
+@pytest.fixture(scope="session")
+def client(
+    database_url: str, storage_root: Path, reporter: RecordingReporter
+) -> Iterator[TestClient]:
     # Внутри `with` все запросы идут в одном цикле событий, в том числе из разных потоков.
     # Без него на каждый запрос создавался бы свой цикл, а соединения пула привязаны к циклу.
-    app = create_app(PostgresDatabase(database_url), LocalDiskStorage(storage_root))
+    app = create_app(PostgresDatabase(database_url), LocalDiskStorage(storage_root), reporter)
     with TestClient(app) as client:
         yield client
 

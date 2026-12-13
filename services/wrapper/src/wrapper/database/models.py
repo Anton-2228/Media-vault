@@ -89,6 +89,15 @@ class FileLockModel(Base):
     operation_id: Mapped[UUID] = mapped_column(ForeignKey("operations.id"))
 
 
+class TokenModel(Base):
+    """Одноразовый токен операции. Хранится хеш: копия базы не дает действующих токенов."""
+
+    __tablename__ = "one_time_tokens"
+
+    token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    operation_id: Mapped[UUID] = mapped_column(ForeignKey("operations.id"))
+
+
 class IndexEntryModel(Base):
     """Индексная запись: часть метаинформации из json, нужная фильтрам и поиску по id."""
 

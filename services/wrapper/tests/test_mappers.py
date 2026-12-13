@@ -9,6 +9,7 @@ from wrapper.database.mappers import (
     IndexEntryMapper,
     IssuedIdMapper,
     NameReservationMapper,
+    TokenMapper,
 )
 from wrapper.database.models import (
     FileLockModel,
@@ -16,6 +17,7 @@ from wrapper.database.models import (
     IndexEntryModel,
     IssuedIdModel,
     NameReservationModel,
+    TokenModel,
 )
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
@@ -32,6 +34,7 @@ ID = uuid.uuid4()
             {"source": "a/b", "name": "x.jpg", "operation_id": ID},
         ),
         (FileLockMapper, FileLockModel, {"file_id": ID, "operation_id": ID}),
+        (TokenMapper, TokenModel, {"token_hash": "0" * 64, "operation_id": ID}),
         (
             IndexEntryMapper,
             IndexEntryModel,

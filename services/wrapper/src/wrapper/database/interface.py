@@ -101,6 +101,19 @@ class Database(ABC):
         """
 
     @abstractmethod
+    async def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
+        """Примитив 9: аннулировать токены операции и записать `tokens`, если она в `created`."""
+
+    @abstractmethod
+    async def start_upload(self, token: str, *, deadline: datetime) -> OperationDTO:
+        """Примитив 4: проверить токен и перевести его операцию из `created` в `uploading`.
+
+        Тем же действием записывает `deadline` — крайний срок `uploading` — и удаляет токен:
+        из двух одновременных проверок одного токена проходит одна. Неизвестный токен, в том
+        числе уже использованный или замененный, получает отказ `token_not_found`.
+        """
+
+    @abstractmethod
     async def check_file_action(
         self, operation_id: UUID, *, expected_state: OperationState, step_number: int | None
     ) -> OperationDTO:
@@ -158,4 +171,5 @@ class Database(ABC):
     async def roll_back_operation(
         self, operation_id: UUID, *, expected_state: OperationState, expected_version: int
     ) -> OperationDTO:
-        """Примитив 6: снятие резервирований и блокировок операции и перевод в `rolled_back`."""
+        """Примитив 6: снятие резервирований и блокировок, аннулирование токенов операции и
+        перевод в `rolled_back`."""
