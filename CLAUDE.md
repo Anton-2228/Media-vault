@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## State of the project
 
-Media Vault collects media from many sources (Telegram, phones and so on) into one central store. Implementation follows `ROADMAP.md`: it lists the steps in order, what each step must deliver and when it counts as done, and its section «Состояние» shows which steps are finished. One step is one working session. Service code appears under `services/` as steps are completed.
+Media Vault collects media from many sources (Telegram, phones and so on) into one central store. Implementation follows `ROADMAP.md`: it lists the steps in order, what each step must deliver and when it counts as done, and its section «Состояние» shows which steps are finished. Steps from 2.4 on are split into lettered sub-steps (2.4а, 2.4б, …): one sub-step is one working session and one change of 300–500 lines of code, tests and docs not counted (its section «Размер изменения» says how to count). Service code appears under `services/` as steps are completed.
 
 This directory is the repository root (origin `Anton-2228/Media-vault` on GitHub). The design lives in two files:
 
