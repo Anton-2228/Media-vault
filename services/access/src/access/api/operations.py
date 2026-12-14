@@ -1,0 +1,48 @@
+"""Внешний API для сервисов-пользователей. Запросы приходят через gateway, который уже
+проверил bearer-token и поставил заголовки сервиса-пользователя."""
+
+from uuid import UUID
+
+from fastapi import APIRouter, Response, status
+
+from access.api.dependencies import ClientDependency, ServiceDependency, SettingsDependency
+from access.api.schemas import IssuedIdResponse, OperationResponse, UploadResponse
+from access.operations import UploadRequest
+
+router = APIRouter()
+
+
+@router.post("/operation-ids", status_code=status.HTTP_201_CREATED)
+def issue_operation_id(client: ClientDependency, service: ServiceDependency) -> IssuedIdResponse:
+    operation_id, expires_at = service.issue_id(client)
+    return IssuedIdResponse(operation_id=operation_id, expires_at=expires_at)
+
+
+@router.post("/uploads")
+def create_upload(
+    body: UploadRequest,
+    client: ClientDependency,
+    service: ServiceDependency,
+    settings: SettingsDependency,
+    response: Response,
+) -> UploadResponse:
+    upload = service.create_upload(client, body)
+    if upload.created:
+        response.status_code = status.HTTP_201_CREATED
+    issued = upload.token is not None
+    return UploadResponse(
+        operation_id=upload.operation.id,
+        state=upload.operation.state,
+        upload_token=upload.token,
+        upload_url=settings.upload_url if issued else None,
+        # ttl токена — крайний срок «создана»: повтор создания его не продлевает.
+        expires_at=upload.operation.deadline if issued else None,
+    )
+
+
+@router.get("/operations/{operation_id}")
+def get_operation(
+    operation_id: UUID, client: ClientDependency, service: ServiceDependency
+) -> OperationResponse:
+    operation = service.get(client, operation_id)
+    return OperationResponse(operation_id=operation.id, type=operation.type, state=operation.state)

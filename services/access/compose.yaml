@@ -1,0 +1,12 @@
+services:
+  access:
+    build: .
+    environment:
+      ACCESS_WRAPPER_URL: ${ACCESS_WRAPPER_URL:-http://wrapper:8000}
+      # Ключ по умолчанию годится только для разработки: в рабочем окружении он приходит из Secret.
+      ACCESS_TOKEN_KEY: ${ACCESS_TOKEN_KEY:-media-vault-access-dev-token-signing-key}
+      ACCESS_UPLOAD_URL: ${ACCESS_UPLOAD_URL:-https://127.0.0.1:8443/transfers/upload}
+      ACCESS_LOG_LEVEL: ${ACCESS_LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${ACCESS_PUBLISHED_PORT:-8002}:8000"
+    restart: unless-stopped

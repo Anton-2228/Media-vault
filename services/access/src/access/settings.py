@@ -1,0 +1,24 @@
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Настройки сервиса из переменных окружения ACCESS_*. Сроки — в секундах."""
+
+    model_config = SettingsConfigDict(env_prefix="ACCESS_")
+
+    # Сервис-обертка над базой знаний: единственный путь к операциям и токенам.
+    wrapper_url: str = "http://wrapper:8000"
+    # Ключ подписи одноразовых токенов. Есть только у сервиса доступа, одинаков у всех экземпляров.
+    token_key: SecretStr = Field(min_length=32)
+    # Адрес gateway, по которому сервис-пользователь загружает файл.
+    upload_url: str = "https://127.0.0.1:8443/transfers/upload"
+    # Срок годности выданного id изменяющей операции.
+    issued_id_ttl: int = 600
+    # ttl одноразового токена загрузки. Он же крайний срок состояния «создана» у загрузки.
+    upload_token_ttl: int = 600
+    # Наибольший размер загружаемого файла в байтах, 20 ГБ.
+    max_file_size: int = 20 * 1024**3
+    host: str = "127.0.0.1"
+    port: int = 8000
+    log_level: str = "INFO"

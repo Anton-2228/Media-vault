@@ -1,0 +1,179 @@
+"""Клиент сервиса-обертки над базой знаний.
+
+Модели контракта здесь собственные: сервисы не импортируют код друг друга. Контракт задает
+обертка, он описан в ее `README.md`, раздел «Контракты». Незнакомые поля ответов игнорируются.
+"""
+
+from abc import ABC, abstractmethod
+from collections.abc import Collection
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+import httpx2 as httpx
+from pydantic import BaseModel
+
+
+class OperationType(StrEnum):
+    UPLOAD = "upload"  # остальные типы добавят шаги, которые их создают
+
+
+class OperationState(StrEnum):
+    CREATED = "created"
+
+
+class Operation(BaseModel):
+    """Операция в ответах обертки. Тип и состояние — строки: обертка узнает о новых раньше."""
+
+    id: UUID
+    type: str
+    state: str
+    version: int
+    params: dict[str, Any]
+    client_id: UUID
+    client_name: str
+    deadline: datetime
+
+
+class FileName(BaseModel):
+    source: str
+    name: str
+
+
+class Conflicts(BaseModel):
+    names_taken: list[FileName] = []
+    files_locked: list[UUID] = []
+    files_not_found: list[UUID] = []
+
+
+class WrapperRefusedError(Exception):
+    """Отказ примитива: условие не выполнено, ничего не изменено."""
+
+    def __init__(
+        self, reason: str, operation: Operation | None, conflicts: Conflicts | None
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.operation = operation
+        self.conflicts = conflicts
+
+
+class WrapperUnavailableError(Exception):
+    """Обертка недоступна или ответила «хранилище недоступно». Действие не выполнено."""
+
+
+class OperationNotFoundError(Exception):
+    pass
+
+
+class WrapperClient(ABC):
+    @abstractmethod
+    def issue_operation_id(self, operation_id: UUID, client_id: UUID, expires_at: datetime) -> None:
+        """Записать выданный сервису-пользователю id изменяющей операции."""
+
+    @abstractmethod
+    def create_operation(
+        self,
+        *,
+        operation_id: UUID,
+        type: OperationType,
+        params: dict[str, Any],
+        client_id: UUID,
+        client_name: str,
+        deadline: datetime,
+        reserve_names: Collection[FileName] = (),
+        lock_new_files: Collection[UUID] = (),
+    ) -> tuple[Operation, bool]:
+        """Примитив 1. Второе значение — создана ли операция этим вызовом: повтор с тем же id
+        возвращает существующую и ничего из своих параметров не применяет."""
+
+    @abstractmethod
+    def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
+        """Примитив 9: аннулировать токены операции и записать новые, только если она в
+        `created`."""
+
+    @abstractmethod
+    def get_operation(self, operation_id: UUID) -> Operation: ...
+
+    @abstractmethod
+    def close(self) -> None:
+        """Освободить соединения. Вызывается при остановке сервиса."""
+
+
+class HttpWrapperClient(WrapperClient):
+    # Ответы прокси и самой обертки, после которых действие не выполнено и его повторяют позже.
+    _UNAVAILABLE_STATUSES = {502, 503, 504}
+
+    def __init__(self, client: httpx.Client) -> None:
+        # Адрес обертки задан в base_url клиента.
+        self._client = client
+
+    def _request(self, method: str, url: str, body: dict[str, Any] | None = None) -> httpx.Response:
+        try:
+            response = self._client.request(method, url, json=body)
+        except httpx.TransportError as error:
+            raise WrapperUnavailableError(f"wrapper is unreachable: {error}") from error
+        if response.status_code in self._UNAVAILABLE_STATUSES:
+            raise WrapperUnavailableError(f"wrapper answered {response.status_code}")
+        if response.status_code == 404:
+            raise OperationNotFoundError(url)
+        if response.status_code == 409 and response.json().get("code") == "refused":
+            refusal = response.json()
+            operation, conflicts = refusal.get("operation"), refusal.get("conflicts")
+            raise WrapperRefusedError(
+                refusal["reason"],
+                Operation.model_validate(operation) if operation else None,
+                Conflicts.model_validate(conflicts) if conflicts else None,
+            )
+        # Остальные ответы, кроме успешных, — ошибка в коде вызывающего: 500 и запись в лог.
+        response.raise_for_status()
+        return response
+
+    def issue_operation_id(self, operation_id: UUID, client_id: UUID, expires_at: datetime) -> None:
+        self._request(
+            "POST",
+            "/issued-ids",
+            {
+                "id": str(operation_id),
+                "client_id": str(client_id),
+                "expires_at": expires_at.isoformat(),
+            },
+        )
+
+    def create_operation(
+        self,
+        *,
+        operation_id: UUID,
+        type: OperationType,
+        params: dict[str, Any],
+        client_id: UUID,
+        client_name: str,
+        deadline: datetime,
+        reserve_names: Collection[FileName] = (),
+        lock_new_files: Collection[UUID] = (),
+    ) -> tuple[Operation, bool]:
+        response = self._request(
+            "POST",
+            "/operations",
+            {
+                "id": str(operation_id),
+                "type": type,
+                "params": params,
+                "client_id": str(client_id),
+                "client_name": client_name,
+                "deadline": deadline.isoformat(),
+                "reserve_names": [name.model_dump() for name in reserve_names],
+                "lock_new_files": [str(file_id) for file_id in lock_new_files],
+            },
+        )
+        return Operation.model_validate(response.json()), response.status_code == 201
+
+    def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
+        self._request("PUT", f"/operations/{operation_id}/tokens", {"tokens": list(tokens)})
+
+    def get_operation(self, operation_id: UUID) -> Operation:
+        return Operation.model_validate(self._request("GET", f"/operations/{operation_id}").json())
+
+    def close(self) -> None:
+        self._client.close()

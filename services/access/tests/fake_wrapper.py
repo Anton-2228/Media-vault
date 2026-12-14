@@ -1,0 +1,106 @@
+import json
+from datetime import UTC, datetime
+
+import httpx2 as httpx
+
+
+def _refused(reason: str, operation: dict | None, conflicts: dict | None = None) -> httpx.Response:
+    body = {"code": "refused", "reason": reason, "operation": operation}
+    if conflicts is not None:
+        body["conflicts"] = conflicts
+    return httpx.Response(409, json=body)
+
+
+class FakeWrapper:
+    """Заглушка сервиса-обертки: те эндпоинты контракта из ее README.md, которыми пользуется
+    сервис доступа, с состоянием в памяти. Отказ примитива ничего не меняет, как и транзакция
+    обертки, которая при отказе откатывается."""
+
+    def __init__(self) -> None:
+        self.issued: dict[str, dict] = {}
+        self.operations: dict[str, dict] = {}
+        self.reservations: dict[tuple[str, str], str] = {}
+        self.locks: dict[str, str] = {}
+        # Имена файлов, которые уже лежат в хранилище: (источник через «/», имя).
+        self.index: set[tuple[str, str]] = set()
+        self.tokens: dict[str, list[str]] = {}
+        self.requests: list[httpx.Request] = []
+        self.unavailable = False
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.unavailable:
+            return httpx.Response(503, json={"code": "storage_unavailable"})
+        body = json.loads(request.content) if request.content else None
+        match request.method, request.url.path.split("/")[1:]:
+            case "POST", ["issued-ids"]:
+                return self._issue(body)
+            case "POST", ["operations"]:
+                return self._create(body)
+            case "PUT", ["operations", operation_id, "tokens"]:
+                return self._replace_tokens(operation_id, body["tokens"])
+            case "GET", ["operations", operation_id] if operation_id in self.operations:
+                return httpx.Response(200, json=self.operations[operation_id])
+        return httpx.Response(404, json={"code": "not_found"})
+
+    def calls(self, method: str, path: str) -> int:
+        return sum(1 for r in self.requests if (r.method, r.url.path) == (method, path))
+
+    def _issue(self, body: dict) -> httpx.Response:
+        issued = self.issued.setdefault(body["id"], body)
+        if issued["client_id"] != body["client_id"]:
+            return _refused("id_taken", None)
+        return httpx.Response(201, json=issued)
+
+    def _create(self, body: dict) -> httpx.Response:
+        existing = self.operations.get(body["id"])
+        if existing is not None:
+            if existing["client_id"] != body["client_id"]:
+                return _refused("id_taken", None)
+            return httpx.Response(200, json=existing)
+
+        issued = self.issued.get(body["id"])
+        if (
+            issued is None
+            or issued["client_id"] != body["client_id"]
+            or datetime.fromisoformat(issued["expires_at"]) <= datetime.now(UTC)
+        ):
+            return _refused("id_not_issued", None)
+
+        names = [(name["source"], name["name"]) for name in body["reserve_names"]]
+        taken = [name for name in names if name in self.reservations or name in self.index]
+        locked = [file_id for file_id in body["lock_new_files"] if file_id in self.locks]
+        if taken or locked:
+            conflicts = {
+                "names_taken": [{"source": source, "name": name} for source, name in taken],
+                "files_locked": locked,
+                "files_not_found": [],
+            }
+            return _refused("conflicts", None, conflicts)
+
+        del self.issued[body["id"]]
+        now = datetime.now(UTC).isoformat()
+        operation = {
+            key: body[key]
+            for key in ("id", "type", "params", "client_id", "client_name", "deadline")
+        } | {
+            "state": "created",
+            "version": 1,
+            "state_changed_at": now,
+            "attempts": 0,
+            "next_attempt_at": None,
+            "created_at": now,
+        }
+        self.operations[body["id"]] = operation
+        self.reservations |= {name: body["id"] for name in names}
+        self.locks |= {file_id: body["id"] for file_id in body["lock_new_files"]}
+        return httpx.Response(201, json=operation)
+
+    def _replace_tokens(self, operation_id: str, tokens: list[str]) -> httpx.Response:
+        operation = self.operations.get(operation_id)
+        if operation is None:
+            return httpx.Response(404, json={"code": "not_found"})
+        if operation["state"] != "created":
+            return _refused("state_mismatch", operation)
+        self.tokens[operation_id] = tokens
+        return httpx.Response(204)

@@ -1,0 +1,24 @@
+from typing import Annotated
+
+from fastapi import Depends, Header, Request
+
+from access.api.schemas import ClientHeaders
+from access.operations import Client, OperationsService
+from access.settings import Settings
+
+
+def get_service(request: Request) -> OperationsService:
+    return request.app.state.service
+
+
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+def get_client(headers: Annotated[ClientHeaders, Header()]) -> Client:
+    return Client(id=headers.x_client_id, name=headers.x_client_name)
+
+
+ServiceDependency = Annotated[OperationsService, Depends(get_service)]
+SettingsDependency = Annotated[Settings, Depends(get_settings)]
+ClientDependency = Annotated[Client, Depends(get_client)]
