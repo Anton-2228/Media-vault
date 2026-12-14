@@ -14,6 +14,10 @@ logger = logging.getLogger(__name__)
 _REJECTION_STATUS = {
     "forbidden": status.HTTP_403_FORBIDDEN,
     "file_too_large": status.HTTP_422_UNPROCESSABLE_CONTENT,
+    # Проверка одноразового токена: gateway возвращает этот ответ сервису-пользователю.
+    "token_invalid": status.HTTP_401_UNAUTHORIZED,
+    "length_required": status.HTTP_411_LENGTH_REQUIRED,
+    "content_too_large": status.HTTP_413_CONTENT_TOO_LARGE,
 }
 
 

@@ -19,6 +19,14 @@ class Settings(BaseSettings):
     upload_token_ttl: int = 600
     # Наибольший размер загружаемого файла в байтах, 20 ГБ.
     max_file_size: int = 20 * 1024**3
+    # Максимальная длительность передачи файла. Она же крайний срок состояния «загружается».
+    max_transfer_duration: int = 6 * 3600
+    # Брокеры кафки через запятую.
+    kafka_bootstrap_servers: str = "kafka:9092"
+    # Предел размера сообщения. Тот же, что у брокера, топиков и консьюмеров, по умолчанию 16 МБ.
+    kafka_max_message_bytes: int = 16 * 1024**2
+    # Топик заданий сервису обработки файлов.
+    jobs_topic: str = "processing-jobs"
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"

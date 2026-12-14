@@ -24,6 +24,7 @@ class FakeWrapper:
         # Имена файлов, которые уже лежат в хранилище: (источник через «/», имя).
         self.index: set[tuple[str, str]] = set()
         self.tokens: dict[str, list[str]] = {}
+        self.steps: dict[str, list[dict]] = {}
         self.requests: list[httpx.Request] = []
         self.unavailable = False
 
@@ -39,8 +40,18 @@ class FakeWrapper:
                 return self._create(body)
             case "PUT", ["operations", operation_id, "tokens"]:
                 return self._replace_tokens(operation_id, body["tokens"])
+            case "POST", ["tokens", "start-upload"]:
+                return self._start_upload(body)
             case "GET", ["operations", operation_id] if operation_id in self.operations:
                 return httpx.Response(200, json=self.operations[operation_id])
+            case "GET", ["operations", operation_id, "steps"] if operation_id in self.operations:
+                return httpx.Response(200, json=self.steps.get(operation_id, []))
+            case "POST", ["operations", operation_id, "steps"] if operation_id in self.operations:
+                return self._add_step(operation_id, body)
+            case "POST", ["operations", operation_id, "transition"] if (
+                operation_id in self.operations
+            ):
+                return self._transition(operation_id, body)
         return httpx.Response(404, json={"code": "not_found"})
 
     def calls(self, method: str, path: str) -> int:
@@ -104,3 +115,46 @@ class FakeWrapper:
             return _refused("state_mismatch", operation)
         self.tokens[operation_id] = tokens
         return httpx.Response(204)
+
+    def _start_upload(self, body: dict) -> httpx.Response:
+        operation_id = next(
+            (key for key, tokens in self.tokens.items() if body["token"] in tokens), None
+        )
+        if operation_id is None:
+            return _refused("token_not_found", None)
+        operation = self.operations[operation_id]
+        # Отказ токен не расходует: он остается до отката операции.
+        if operation["state"] != "created":
+            return _refused("state_mismatch", operation)
+        self.tokens[operation_id].remove(body["token"])
+        operation |= {"state": "uploading", "version": operation["version"] + 1}
+        operation["deadline"] = body["deadline"]
+        return httpx.Response(200, json=operation)
+
+    def _add_step(self, operation_id: str, body: dict) -> httpx.Response:
+        operation = self.operations[operation_id]
+        steps = self.steps.setdefault(operation_id, [])
+        recorded = next((step for step in steps if step["id"] == body["id"]), None)
+        if recorded is not None:
+            if recorded["number"] == body["number"]:
+                return httpx.Response(200, json=recorded)
+            return _refused("step_id_taken", operation)
+        if operation["state"] != body["expected_state"]:
+            return _refused("state_mismatch", operation)
+        if body["number"] != len(steps) + 1:
+            return _refused("number_not_next", operation)
+        step = {key: body[key] for key in ("id", "number", "data")} | {
+            "operation_id": operation_id,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        steps.append(step)
+        return httpx.Response(201, json=step)
+
+    def _transition(self, operation_id: str, body: dict) -> httpx.Response:
+        operation = self.operations[operation_id]
+        if operation["state"] != body["expected_state"]:
+            return _refused("state_mismatch", operation)
+        if operation["version"] != body["expected_version"]:
+            return _refused("version_mismatch", operation)
+        operation |= {"state": body["new_state"], "version": operation["version"] + 1}
+        return httpx.Response(200, json=operation)

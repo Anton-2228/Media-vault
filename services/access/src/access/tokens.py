@@ -30,3 +30,9 @@ class TokenSigner:
     def issue(self) -> str:
         random_part = _encode(secrets.token_bytes(_RANDOM_BYTES))
         return f"{random_part}.{self._sign(random_part)}"
+
+    def verify(self, token: str) -> bool:
+        """Подписан ли токен этим ключом. Выдан ли он и не израсходован ли, решает обертка."""
+        random_part, _, signature = token.partition(".")
+        # compare_digest принимает только ASCII-строки; время сравнения не зависит от совпадения.
+        return signature.isascii() and hmac.compare_digest(signature, self._sign(random_part))

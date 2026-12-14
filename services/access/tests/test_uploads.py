@@ -7,30 +7,21 @@ from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from conftest import CLIENT_ID, CLIENT_NAME, TOKEN_KEY, build_client, client_headers
+from conftest import (
+    CLIENT_ID,
+    CLIENT_NAME,
+    SHA256,
+    TOKEN_KEY,
+    build_client,
+    client_headers,
+    upload_body,
+)
 from fake_wrapper import FakeWrapper
 from fastapi.testclient import TestClient
 
 from access.policy import AccessPolicy
 from access.settings import Settings
 from access.wrapper_client import OperationType
-
-SHA256 = "AB" * 32
-
-
-def upload_body(client: TestClient, **overrides) -> dict:
-    """Тело создания загрузки с только что выданным id."""
-    response = client.post("/operation-ids")
-    assert response.status_code == 201
-    return {
-        "operation_id": response.json()["operation_id"],
-        "source": ["telegram", "чат"],
-        "name": "фото.jpg",
-        "keep_name": True,
-        "size": 3,
-        "sha256": SHA256,
-        "metadata": {"caption": "привет"},
-    } | overrides
 
 
 def test_issued_id_is_recorded_for_the_client(client: TestClient, wrapper: FakeWrapper):

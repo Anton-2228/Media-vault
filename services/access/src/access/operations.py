@@ -75,7 +75,7 @@ class Upload:
 
 class RejectedError(Exception):
     """Запрос отклонен, ничего не изменено. Отклоненное создание операцию не создает, и
-    выданный id остается действительным."""
+    выданный id остается действительным; отклоненная проверка токена его не расходует."""
 
     def __init__(self, code: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(code)

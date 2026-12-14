@@ -1,13 +1,17 @@
 import time
 
 from fastapi import Response
-from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 REQUEST_DURATION = Histogram(
     "http_request_duration_seconds",
     "Duration of HTTP requests. The _count series is the number of requests.",
     ["method", "endpoint", "status"],
+)
+TOKENS_BAD_SIGNATURE = Counter(
+    "one_time_tokens_bad_signature",
+    "One-time tokens rejected by signature, without a request to the knowledge base.",
 )
 
 

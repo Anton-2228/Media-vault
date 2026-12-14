@@ -20,7 +20,12 @@ class OperationType(StrEnum):
 
 
 class OperationState(StrEnum):
+    """Состояния, которые сервис доступа называет сам: ожидаемое и новое в переходах."""
+
     CREATED = "created"
+    UPLOADING = "uploading"
+    PROCESSING = "processing"
+    ROLLING_BACK = "rolling_back"
 
 
 class Operation(BaseModel):
@@ -34,6 +39,12 @@ class Operation(BaseModel):
     client_id: UUID
     client_name: str
     deadline: datetime
+
+
+class Step(BaseModel):
+    id: UUID
+    number: int
+    data: dict[str, Any]
 
 
 class FileName(BaseModel):
@@ -94,7 +105,31 @@ class WrapperClient(ABC):
         `created`."""
 
     @abstractmethod
+    def start_upload(self, token: str, deadline: datetime) -> Operation:
+        """Примитив 4: израсходовать токен и перевести его операцию из `created` в `uploading`
+        с крайним сроком `deadline`. Ответ — операция после перехода."""
+
+    @abstractmethod
     def get_operation(self, operation_id: UUID) -> Operation: ...
+
+    @abstractmethod
+    def list_steps(self, operation_id: UUID) -> list[Step]: ...
+
+    @abstractmethod
+    def add_step(
+        self,
+        operation_id: UUID,
+        *,
+        step_id: UUID,
+        number: int,
+        expected_state: OperationState,
+        data: dict[str, Any],
+    ) -> Step:
+        """Примитив 3. Повтор с тем же `step_id` и номером возвращает записанный шаг."""
+
+    @abstractmethod
+    def transition(self, operation: Operation, new_state: OperationState) -> Operation:
+        """Примитив 2: compare-and-set из состояния и версии `operation` в `new_state`."""
 
     @abstractmethod
     def close(self) -> None:
@@ -172,8 +207,46 @@ class HttpWrapperClient(WrapperClient):
     def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
         self._request("PUT", f"/operations/{operation_id}/tokens", {"tokens": list(tokens)})
 
+    def start_upload(self, token: str, deadline: datetime) -> Operation:
+        response = self._request(
+            "POST", "/tokens/start-upload", {"token": token, "deadline": deadline.isoformat()}
+        )
+        return Operation.model_validate(response.json())
+
     def get_operation(self, operation_id: UUID) -> Operation:
         return Operation.model_validate(self._request("GET", f"/operations/{operation_id}").json())
+
+    def list_steps(self, operation_id: UUID) -> list[Step]:
+        response = self._request("GET", f"/operations/{operation_id}/steps")
+        return [Step.model_validate(step) for step in response.json()]
+
+    def add_step(
+        self,
+        operation_id: UUID,
+        *,
+        step_id: UUID,
+        number: int,
+        expected_state: OperationState,
+        data: dict[str, Any],
+    ) -> Step:
+        response = self._request(
+            "POST",
+            f"/operations/{operation_id}/steps",
+            {"id": str(step_id), "number": number, "expected_state": expected_state, "data": data},
+        )
+        return Step.model_validate(response.json())
+
+    def transition(self, operation: Operation, new_state: OperationState) -> Operation:
+        response = self._request(
+            "POST",
+            f"/operations/{operation.id}/transition",
+            {
+                "expected_state": operation.state,
+                "expected_version": operation.version,
+                "new_state": new_state,
+            },
+        )
+        return Operation.model_validate(response.json())
 
     def close(self) -> None:
         self._client.close()

@@ -1,5 +1,6 @@
 include:
   - services/likec4/compose.yaml
+  - services/kafka/compose.yaml
   - services/wrapper/compose.yaml
   - services/access/compose.yaml
   - services/seafile/compose.yaml
