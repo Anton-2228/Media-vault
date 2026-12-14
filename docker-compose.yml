@@ -1,6 +1,7 @@
 include:
   - services/likec4/compose.yaml
   - services/kafka/compose.yaml
+  - services/redis/compose.yaml
   - services/wrapper/compose.yaml
   - services/access/compose.yaml
   - services/processing/compose.yaml

@@ -5,6 +5,7 @@ description = "Media Vault: сервис доступа к файлам"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "celery[redis]>=5.7.0",
     "confluent-kafka>=2.16.2",
     "fastapi>=0.168.0",
     "httpx2>=2.18.1",

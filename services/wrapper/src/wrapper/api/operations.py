@@ -10,10 +10,17 @@ from wrapper.api.schemas import (
     CreateOperationRequest,
     IssueIdRequest,
     ReplaceTokensRequest,
+    ServiceFieldsRequest,
     StartUploadRequest,
     TransitionRequest,
 )
-from wrapper.database.dto import IssuedIdDTO, OperationDTO, StepDTO
+from wrapper.database.dto import (
+    IssuedIdDTO,
+    OperationBatch,
+    OperationDTO,
+    OperationSelection,
+    StepDTO,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -69,6 +76,13 @@ async def create_operation(
     return operation
 
 
+@router.post("/operations/select")
+async def select_operations(
+    body: OperationSelection, database: DatabaseDependency
+) -> OperationBatch:
+    return await database.select_operations(body)
+
+
 @router.get("/operations/{operation_id}")
 async def get_operation(operation_id: UUID, database: DatabaseDependency) -> OperationDTO:
     return await database.get_operation(operation_id)
@@ -91,6 +105,24 @@ async def transition(
             "client_id": operation.client_id,
             "from_state": body.expected_state,
             "to_state": operation.state,
+        },
+    )
+    return operation
+
+
+@router.post("/operations/{operation_id}/service-fields")
+async def set_service_fields(
+    operation_id: UUID, body: ServiceFieldsRequest, database: DatabaseDependency
+) -> OperationDTO:
+    operation = await database.set_service_fields(
+        operation_id, expected_state=body.expected_state, fields=body.fields
+    )
+    logger.info(
+        "operation service fields changed",
+        extra={
+            "operation_id": operation.id,
+            "client_id": operation.client_id,
+            "fields": body.fields.model_dump(mode="json", exclude_unset=True),
         },
     )
     return operation

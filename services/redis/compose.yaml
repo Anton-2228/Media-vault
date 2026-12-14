@@ -1,0 +1,14 @@
+# Брокер Celery для фоновых задач сервисов. Данных системы в нем нет, поэтому нет ни тома,
+# ни сохранения на диск: после перезапуска beat восстанавливает расписание сам.
+services:
+  redis:
+    image: redis:8.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${REDIS_PUBLISHED_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped

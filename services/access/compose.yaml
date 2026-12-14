@@ -1,15 +1,35 @@
+# Переменные общие у сервиса, воркера Celery и beat: все трое работают с одними настройками.
+x-access-environment: &access-environment
+  ACCESS_WRAPPER_URL: ${ACCESS_WRAPPER_URL:-http://wrapper:8000}
+  # Ключ по умолчанию годится только для разработки: в рабочем окружении он приходит из Secret.
+  ACCESS_TOKEN_KEY: ${ACCESS_TOKEN_KEY:-media-vault-access-dev-token-signing-key}
+  ACCESS_UPLOAD_URL: ${ACCESS_UPLOAD_URL:-https://127.0.0.1:8443/transfers/upload}
+  ACCESS_KAFKA_BOOTSTRAP_SERVERS: ${ACCESS_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+  # Тот же предел, что у брокера (KAFKA_MESSAGE_MAX_BYTES).
+  ACCESS_KAFKA_MAX_MESSAGE_BYTES: ${ACCESS_KAFKA_MAX_MESSAGE_BYTES:-16777216}
+  ACCESS_REDIS_URL: ${ACCESS_REDIS_URL:-redis://redis:6379/0}
+  ACCESS_LOG_LEVEL: ${ACCESS_LOG_LEVEL:-INFO}
+
 services:
   access:
     build: .
-    environment:
-      ACCESS_WRAPPER_URL: ${ACCESS_WRAPPER_URL:-http://wrapper:8000}
-      # Ключ по умолчанию годится только для разработки: в рабочем окружении он приходит из Secret.
-      ACCESS_TOKEN_KEY: ${ACCESS_TOKEN_KEY:-media-vault-access-dev-token-signing-key}
-      ACCESS_UPLOAD_URL: ${ACCESS_UPLOAD_URL:-https://127.0.0.1:8443/transfers/upload}
-      ACCESS_KAFKA_BOOTSTRAP_SERVERS: ${ACCESS_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
-      # Тот же предел, что у брокера (KAFKA_MESSAGE_MAX_BYTES).
-      ACCESS_KAFKA_MAX_MESSAGE_BYTES: ${ACCESS_KAFKA_MAX_MESSAGE_BYTES:-16777216}
-      ACCESS_LOG_LEVEL: ${ACCESS_LOG_LEVEL:-INFO}
+    environment: *access-environment
     ports:
       - "127.0.0.1:${ACCESS_PUBLISHED_PORT:-8002}:8000"
+    restart: unless-stopped
+
+  access-worker:
+    build: .
+    environment: *access-environment
+    # --quiet убирает стартовый баннер: он печатается мимо json-логов.
+    command: ["celery", "-A", "access.worker", "--quiet", "worker"]
+    restart: unless-stopped
+
+  # Ровно один экземпляр: второй beat запускал бы каждую задачу дважды.
+  access-beat:
+    build: .
+    environment: *access-environment
+    # Файл расписания — во временной директории: рабочая директория образа не пишется.
+    command:
+      ["celery", "-A", "access.worker", "--quiet", "beat", "--schedule", "/tmp/celerybeat-schedule"]
     restart: unless-stopped

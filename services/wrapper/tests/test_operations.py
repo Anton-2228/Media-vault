@@ -23,7 +23,9 @@ def test_created_operation_is_in_created_with_the_given_parameters(client: TestC
     assert created["state"] == "created"
     assert created["version"] == 1
     assert created["attempts"] == 0
+    assert created["resends"] == 0
     assert created["next_attempt_at"] is None
+    assert created["trash_cleaned"] is False
     assert {key: created[key] for key in body} == body
     assert client.get(f"/operations/{body['id']}").json() == created
 

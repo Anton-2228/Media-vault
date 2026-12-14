@@ -9,9 +9,12 @@ from wrapper.database.dto import (
     HistoryEntryDTO,
     IndexEntryDTO,
     IssuedIdDTO,
+    OperationBatch,
     OperationDTO,
+    OperationSelection,
     OperationState,
     OperationType,
+    ServiceFields,
     StepDTO,
 )
 
@@ -82,7 +85,23 @@ class Database(ABC):
         expected_version: int,
         new_state: OperationState,
     ) -> OperationDTO:
-        """Compare-and-set состояния. Тем же действием записывает момент перехода."""
+        """Compare-and-set состояния. Тем же действием записывает момент перехода.
+
+        Как и все переходы, сбрасывает `resends` и `next_attempt_at`: они относятся к состоянию.
+        """
+
+    @abstractmethod
+    async def set_service_fields(
+        self, operation_id: UUID, *, expected_state: OperationState, fields: ServiceFields
+    ) -> OperationDTO:
+        """Примитив 10: изменить заданные служебные поля, если операция в `expected_state`.
+
+        Состояние и версию не меняет: перевод с версией, прочитанной до изменения, проходит.
+        """
+
+    @abstractmethod
+    async def select_operations(self, selection: OperationSelection) -> OperationBatch:
+        """Выборка порцией для периодических задач."""
 
     @abstractmethod
     async def add_step(

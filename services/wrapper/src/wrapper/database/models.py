@@ -6,9 +6,11 @@ from sqlalchemy import (
     BigInteger,
     DateTime,
     ForeignKey,
+    Index,
     MetaData,
     Text,
     UniqueConstraint,
+    false,
     func,
     text,
 )
@@ -29,6 +31,8 @@ class Base(DeclarativeBase):
 
 class OperationModel(Base):
     __tablename__ = "operations"
+    # Выборки периодических задач идут по состоянию и времени в нем.
+    __table_args__ = (Index("ix_operations_state_state_changed_at", "state", "state_changed_at"),)
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     type: Mapped[str] = mapped_column(Text)
@@ -42,8 +46,13 @@ class OperationModel(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     # Служебные поля сервиса доступа к файлам: в машину состояний не входят.
+    # Попытки отката, закончившиеся ошибкой шага.
     attempts: Mapped[int] = mapped_column(server_default=text("0"))
+    # Повторные отправки задания в текущем состоянии: по ним растет интервал. Переход сбрасывает.
+    resends: Mapped[int] = mapped_column(server_default=text("0"))
+    # Время следующей попытки в текущем состоянии. Переход сбрасывает.
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    trash_cleaned: Mapped[bool] = mapped_column(server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

@@ -36,6 +36,8 @@ class FakeWrapper:
         match request.method, request.url.path.split("/")[1:]:
             case "POST", ["issued-ids"]:
                 return self._issue(body)
+            case "POST", ["issued-ids", "delete-expired"]:
+                return self._delete_expired()
             case "POST", ["operations"]:
                 return self._create(body)
             case "PUT", ["operations", operation_id, "tokens"]:
@@ -62,6 +64,17 @@ class FakeWrapper:
         if issued["client_id"] != body["client_id"]:
             return _refused("id_taken", None)
         return httpx.Response(201, json=issued)
+
+    def _delete_expired(self) -> httpx.Response:
+        now = datetime.now(UTC)
+        expired = [
+            key
+            for key, issued in self.issued.items()
+            if datetime.fromisoformat(issued["expires_at"]) <= now
+        ]
+        for key in expired:
+            del self.issued[key]
+        return httpx.Response(200, json={"deleted": len(expired)})
 
     def _create(self, body: dict) -> httpx.Response:
         existing = self.operations.get(body["id"])

@@ -11,7 +11,13 @@ from pydantic import (
     model_validator,
 )
 
-from wrapper.database.dto import FileName, IndexEntryDTO, OperationState, OperationType
+from wrapper.database.dto import (
+    FileName,
+    IndexEntryDTO,
+    OperationState,
+    OperationType,
+    ServiceFields,
+)
 from wrapper.storage.interface import TEMP, TOP_LEVEL_DIRECTORIES
 
 
@@ -68,6 +74,11 @@ class TransitionRequest(CompareAndSetRequest):
         if state in (OperationState.COMPLETED, OperationState.ROLLED_BACK):
             raise ValueError(f"{state} is reached only through /complete or /roll-back")
         return state
+
+
+class ServiceFieldsRequest(BaseModel):
+    expected_state: OperationState
+    fields: ServiceFields
 
 
 class AddStepRequest(BaseModel):

@@ -17,9 +17,12 @@ from wrapper.database.dto import (
     HistoryEntryDTO,
     IndexEntryDTO,
     IssuedIdDTO,
+    OperationBatch,
     OperationDTO,
+    OperationSelection,
     OperationState,
     OperationType,
+    ServiceFields,
     StepDTO,
 )
 from wrapper.database.errors import (
@@ -265,6 +268,52 @@ class PostgresDatabase(Database):
                 session, operation_id, expected_state, expected_version, new_state
             )
 
+    async def set_service_fields(
+        self, operation_id: UUID, *, expected_state: OperationState, fields: ServiceFields
+    ) -> OperationDTO:
+        statement = (
+            update(OperationModel)
+            .where(OperationModel.id == operation_id, OperationModel.state == expected_state)
+            .values(fields.model_dump(exclude_unset=True))
+            .returning(OperationModel)
+        )
+        async with self._transaction() as session:
+            updated = (await session.scalars(statement)).one_or_none()
+            if updated is not None:
+                return OperationMapper.to_dto(updated)
+            actual = OperationMapper.to_dto(await self._get(session, operation_id))
+            raise PrimitiveRefusedError(operation_id, RefusalReason.STATE_MISMATCH, actual)
+
+    async def select_operations(self, selection: OperationSelection) -> OperationBatch:
+        now = func.now()
+        conditions = [OperationModel.state.in_(selection.states)]
+        if selection.types is not None:
+            conditions.append(OperationModel.type.in_(selection.types))
+        if selection.deadline_passed:
+            conditions.append(OperationModel.deadline <= now)
+        if selection.in_state_for is not None:
+            conditions.append(OperationModel.state_changed_at <= now - selection.in_state_for)
+        if selection.attempt_due_after is not None:
+            first_attempt = OperationModel.state_changed_at + selection.attempt_due_after
+            conditions.append(func.coalesce(OperationModel.next_attempt_at, first_attempt) <= now)
+        if selection.trash_cleaned is not None:
+            conditions.append(OperationModel.trash_cleaned == selection.trash_cleaned)
+        # shortcut: завершенные операции копятся, и выборка неочищенных корзин читает их все;
+        # частичный индекс понадобится, когда шаг 7.5а задаст срок хранения операций.
+        async with self._transaction() as session:
+            total = await session.scalar(
+                select(func.count()).select_from(OperationModel).where(*conditions)
+            )
+            operations = await session.scalars(
+                select(OperationModel)
+                .where(*conditions)
+                .order_by(OperationModel.state_changed_at, OperationModel.id)
+                .limit(selection.limit)
+            )
+            return OperationBatch(
+                total=total, operations=[OperationMapper.to_dto(model) for model in operations]
+            )
+
     async def complete_operation(
         self, operation_id: UUID, *, expected_state: OperationState, expected_version: int
     ) -> OperationDTO:
@@ -307,7 +356,11 @@ class PostgresDatabase(Database):
         new_state: OperationState,
         deadline: datetime | None = None,
     ) -> OperationDTO:
-        """Compare-and-set состояния. `deadline`, если задан, записывается тем же запросом."""
+        """Compare-and-set состояния. `deadline`, если задан, записывается тем же запросом.
+
+        Число повторных отправок и время следующей попытки относятся к состоянию, поэтому
+        переход их сбрасывает. Число попыток отката остается.
+        """
         statement = (
             update(OperationModel)
             .where(
@@ -320,6 +373,8 @@ class PostgresDatabase(Database):
                 state=new_state,
                 version=OperationModel.version + 1,
                 state_changed_at=func.now(),
+                resends=0,
+                next_attempt_at=None,
                 **({"deadline": deadline} if deadline is not None else {}),
             )
             .returning(OperationModel)

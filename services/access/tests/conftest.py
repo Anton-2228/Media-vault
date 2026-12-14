@@ -56,6 +56,13 @@ class RecordingProducer(Producer):
         pass
 
 
+def wrapper_client(wrapper: FakeWrapper) -> HttpWrapperClient:
+    """Настоящий HTTP-клиент обертки, который ходит в заглушку."""
+    return HttpWrapperClient(
+        httpx.Client(base_url="http://wrapper:8000", transport=httpx.MockTransport(wrapper.handle))
+    )
+
+
 def build_client(
     wrapper: FakeWrapper,
     settings: Settings,
@@ -63,11 +70,8 @@ def build_client(
     producer: Producer | None = None,
 ) -> TestClient:
     """Сервис доступа, который ходит в заглушку обертки настоящим HTTP-клиентом."""
-    http = httpx.Client(
-        base_url="http://wrapper:8000", transport=httpx.MockTransport(wrapper.handle)
-    )
     app = create_app(
-        HttpWrapperClient(http),
+        wrapper_client(wrapper),
         TokenSigner(TOKEN_KEY.encode()),
         policy or AllowAllPolicy(),
         producer or RecordingProducer(),

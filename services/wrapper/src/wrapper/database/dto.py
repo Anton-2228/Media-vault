@@ -1,9 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
 class OperationType(StrEnum):
@@ -56,8 +56,50 @@ class OperationDTO(BaseModel):
     deadline: datetime
     state_changed_at: datetime
     attempts: int
+    resends: int
     next_attempt_at: datetime | None
+    trash_cleaned: bool
     created_at: datetime
+
+
+class ServiceFields(BaseModel):
+    """Служебные поля операции, которые ведет сервис доступа к файлам. Меняются только заданные."""
+
+    attempts: int = Field(0, ge=0)
+    resends: int = Field(0, ge=0)
+    next_attempt_at: AwareDatetime | None = None
+    trash_cleaned: bool = False
+
+    @model_validator(mode="after")
+    def something_to_change(self) -> ServiceFields:
+        if not self.model_fields_set:
+            raise ValueError("at least one field must be given")
+        return self
+
+
+class OperationSelection(BaseModel):
+    """Условия выборки операций для периодических задач. Заданные условия действуют вместе.
+
+    Время сравнивается по часам базы. Длительности — в секундах.
+    """
+
+    states: list[OperationState] = Field(min_length=1)
+    types: list[OperationType] | None = None
+    # Крайний срок текущего состояния прошел.
+    deadline_passed: bool = False
+    # С перехода в текущее состояние прошло не меньше этого.
+    in_state_for: timedelta | None = None
+    # Время следующей попытки наступило, а если оно не назначено — с перехода прошло столько.
+    attempt_due_after: timedelta | None = None
+    trash_cleaned: bool | None = None
+    limit: int = Field(100, ge=1, le=1000)
+
+
+class OperationBatch(BaseModel):
+    """Порция выборки, самые давние по времени перехода первыми, и число всех подходящих."""
+
+    total: int
+    operations: list[OperationDTO]
 
 
 class StepDTO(BaseModel):

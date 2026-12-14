@@ -84,6 +84,10 @@ class WrapperClient(ABC):
         """Записать выданный сервису-пользователю id изменяющей операции."""
 
     @abstractmethod
+    def delete_expired_operation_ids(self) -> int:
+        """Удалить выданные id, срок которых прошел по часам базы. Ответ — сколько удалено."""
+
+    @abstractmethod
     def create_operation(
         self,
         *,
@@ -175,6 +179,9 @@ class HttpWrapperClient(WrapperClient):
                 "expires_at": expires_at.isoformat(),
             },
         )
+
+    def delete_expired_operation_ids(self) -> int:
+        return self._request("POST", "/issued-ids/delete-expired").json()["deleted"]
 
     def create_operation(
         self,
