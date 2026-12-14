@@ -16,7 +16,7 @@ signer = TokenSigner(settings.token_key.get_secret_value().encode())
 producer = KafkaProducer(settings.kafka_bootstrap_servers, settings.kafka_max_message_bytes)
 # Настройка логов и лог запросов uvicorn отключены: все записи идут через json-форматтер.
 uvicorn.run(
-    create_app(wrapper, signer, AllowAllPolicy(), producer, settings),
+    create_app(wrapper, signer, AllowAllPolicy(), producer, settings, consume_results=True),
     host=settings.host,
     port=settings.port,
     log_config=None,

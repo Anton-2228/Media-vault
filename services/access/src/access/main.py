@@ -10,7 +10,9 @@ from access.api.transfers import router as transfers_router
 from access.kafka import Producer
 from access.metrics import MetricsMiddleware, metrics
 from access.operations import OperationsService
+from access.owner import OwnerActions
 from access.policy import AccessPolicy
+from access.results import ResultConsumer
 from access.settings import Settings
 from access.tokens import TokenSigner
 from access.transfers import TransfersService
@@ -23,10 +25,31 @@ def create_app(
     policy: AccessPolicy,
     producer: Producer,
     settings: Settings,
+    *,
+    consume_results: bool = False,
 ) -> FastAPI:
+    """`consume_results` запускает консьюмер результатов заданий вместе с сервисом. Тесты
+    эндпоинтов обходятся без него и без кафки."""
+    owner = OwnerActions(
+        wrapper, producer, jobs_topic=settings.jobs_topic, events_topic=settings.events_topic
+    )
+    consumer = ResultConsumer(
+        wrapper,
+        owner,
+        bootstrap_servers=settings.kafka_bootstrap_servers,
+        group=settings.consumer_group,
+        topic=settings.results_topic,
+        max_message_bytes=settings.kafka_max_message_bytes,
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if consume_results:
+            consumer.start()
         yield
+        # Консьюмер останавливается первым: его действие еще может идти через клиентов.
+        if consume_results:
+            consumer.stop()
         wrapper.close()
         producer.close()
 
@@ -43,8 +66,7 @@ def create_app(
     app.state.transfers = TransfersService(
         wrapper,
         signer,
-        producer,
-        jobs_topic=settings.jobs_topic,
+        owner,
         max_file_size=settings.max_file_size,
         max_transfer_duration=timedelta(seconds=settings.max_transfer_duration),
     )

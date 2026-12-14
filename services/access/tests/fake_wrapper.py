@@ -25,6 +25,8 @@ class FakeWrapper:
         self.index: set[tuple[str, str]] = set()
         self.tokens: dict[str, list[str]] = {}
         self.steps: dict[str, list[dict]] = {}
+        # Файлы хранилища, которые читает сервис доступа: путь — содержимое.
+        self.files: dict[str, bytes] = {}
         self.requests: list[httpx.Request] = []
         self.unavailable = False
 
@@ -54,6 +56,16 @@ class FakeWrapper:
                 operation_id in self.operations
             ):
                 return self._transition(operation_id, body)
+            case "POST", ["operations", operation_id, "complete" | "roll-back" as action] if (
+                operation_id in self.operations
+            ):
+                return self._finish(operation_id, action, body)
+            case "POST", ["storage", "read"]:
+                if body["path"] not in self.files:
+                    return httpx.Response(
+                        409, json={"code": "storage_refused", "reason": "path_not_found"}
+                    )
+                return httpx.Response(200, content=self.files[body["path"]])
         return httpx.Response(404, json={"code": "not_found"})
 
     def calls(self, method: str, path: str) -> int:
@@ -170,4 +182,20 @@ class FakeWrapper:
         if operation["version"] != body["expected_version"]:
             return _refused("version_mismatch", operation)
         operation |= {"state": body["new_state"], "version": operation["version"] + 1}
+        return httpx.Response(200, json=operation)
+
+    def _finish(self, operation_id: str, action: str, body: dict) -> httpx.Response:
+        """Примитивы 5 и 6: перевод со снятием резервирований и блокировок, откат еще и
+        аннулирует токены."""
+        operation = self.operations[operation_id]
+        if operation["state"] != body["expected_state"]:
+            return _refused("state_mismatch", operation)
+        if operation["version"] != body["expected_version"]:
+            return _refused("version_mismatch", operation)
+        self.reservations = {k: v for k, v in self.reservations.items() if v != operation_id}
+        self.locks = {k: v for k, v in self.locks.items() if v != operation_id}
+        if action == "roll-back":
+            self.tokens.pop(operation_id, None)
+        new_state = "completed" if action == "complete" else "rolled_back"
+        operation |= {"state": new_state, "version": operation["version"] + 1}
         return httpx.Response(200, json=operation)

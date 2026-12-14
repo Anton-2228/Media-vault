@@ -8,7 +8,15 @@ from collections.abc import Iterator
 
 import confluent_kafka
 import pytest
-from conftest import TOKEN_KEY, build_client, upload_body
+from conftest import (
+    TOKEN_KEY,
+    RecordingProducer,
+    build_client,
+    result,
+    result_consumer,
+    upload_body,
+    upload_in,
+)
 from fake_wrapper import FakeWrapper
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
@@ -104,6 +112,43 @@ def test_completed_transfer_puts_exactly_one_job_into_the_topic(kafka: str):
         "operation_id": body["operation_id"],
         "state": "processing",
     }
+
+
+def wait_until(condition, timeout: float = 60) -> None:
+    started = time.monotonic()
+    while not condition():
+        assert time.monotonic() - started < timeout, "condition not reached"
+        time.sleep(0.1)
+
+
+def test_result_interrupted_before_the_offset_commit_is_delivered_again(kafka: str):
+    wrapper = FakeWrapper()
+    operation = upload_in(wrapper, "processed")
+    events = RecordingProducer()
+    group = str(uuid.uuid4())
+    settings = Settings(
+        token_key=TOKEN_KEY, results_topic=f"results-{uuid.uuid4()}", consumer_group=group
+    )
+    sender = KafkaProducer(kafka, settings.kafka_max_message_bytes)
+    sender.send(settings.results_topic, uuid.UUID(operation["id"]), json.loads(result(operation)))
+    sender.close()
+    reads = f"/operations/{operation['id']}"
+
+    # Кафка не принимает событие: тот же экземпляр возвращается к результату снова.
+    events.down = True
+    first = result_consumer(wrapper, events, settings, kafka)
+    first.start()
+    wait_until(lambda: wrapper.calls("GET", reads) >= 2)
+    first.stop()
+    assert operation["state"] == "processed"
+
+    # Оффсет не подтвержден: результат получает и новый экземпляр той же группы.
+    events.down = False
+    second = result_consumer(wrapper, events, settings, kafka)
+    second.start()
+    wait_until(lambda: operation["state"] == "completed")
+    second.stop()
+    assert len([m for m in events.messages if m[0] == settings.events_topic]) == 1
 
 
 def test_unreachable_kafka_is_a_send_error():

@@ -25,7 +25,12 @@ class OperationState(StrEnum):
     CREATED = "created"
     UPLOADING = "uploading"
     PROCESSING = "processing"
+    PROCESSED = "processed"
+    PROCESSING_FAILED = "processing_failed"
     ROLLING_BACK = "rolling_back"
+    STEPS_ROLLED_BACK = "steps_rolled_back"
+    COMPLETED = "completed"
+    ROLLED_BACK = "rolled_back"
 
 
 class Operation(BaseModel):
@@ -134,6 +139,19 @@ class WrapperClient(ABC):
     @abstractmethod
     def transition(self, operation: Operation, new_state: OperationState) -> Operation:
         """Примитив 2: compare-and-set из состояния и версии `operation` в `new_state`."""
+
+    @abstractmethod
+    def complete(self, operation: Operation) -> Operation:
+        """Примитив 5: compare-and-set в `completed` со снятием резервирований и блокировок."""
+
+    @abstractmethod
+    def roll_back(self, operation: Operation) -> Operation:
+        """Примитив 6: compare-and-set в `rolled_back` со снятием резервирований, блокировок и
+        токенов."""
+
+    @abstractmethod
+    def read(self, path: str) -> bytes:
+        """Содержимое файла хранилища целиком."""
 
     @abstractmethod
     def close(self) -> None:
@@ -254,6 +272,23 @@ class HttpWrapperClient(WrapperClient):
             },
         )
         return Operation.model_validate(response.json())
+
+    def complete(self, operation: Operation) -> Operation:
+        return self._finish(operation, "complete")
+
+    def roll_back(self, operation: Operation) -> Operation:
+        return self._finish(operation, "roll-back")
+
+    def _finish(self, operation: Operation, action: str) -> Operation:
+        response = self._request(
+            "POST",
+            f"/operations/{operation.id}/{action}",
+            {"expected_state": operation.state, "expected_version": operation.version},
+        )
+        return Operation.model_validate(response.json())
+
+    def read(self, path: str) -> bytes:
+        return self._request("POST", "/storage/read", {"path": path}).content
 
     def close(self) -> None:
         self._client.close()

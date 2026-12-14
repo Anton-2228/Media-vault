@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     kafka_max_message_bytes: int = 16 * 1024**2
     # Топик заданий сервису обработки файлов.
     jobs_topic: str = "processing-jobs"
+    # Топик результатов заданий от сервиса обработки файлов.
+    results_topic: str = "processing-results"
+    # Группа консьюмеров результатов: экземпляры сервиса делят партиции между собой.
+    consumer_group: str = "access"
+    # Топик событий об изменениях для сервиса подписок.
+    events_topic: str = "file-events"
     # Брокер Celery. Данных системы в Redis нет. У каждого сервиса свой номер базы Redis.
     redis_url: str = "redis://redis:6379/0"
     # Интервал задачи, которая удаляет просроченные неиспользованные id операций.

@@ -1,5 +1,7 @@
+import json
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from urllib.parse import quote
 
 import httpx2 as httpx
@@ -9,7 +11,9 @@ from fastapi.testclient import TestClient
 
 from access.kafka import KafkaSendError, Producer
 from access.main import create_app
+from access.owner import OwnerActions
 from access.policy import AccessPolicy, AllowAllPolicy
+from access.results import ResultConsumer
 from access.settings import Settings
 from access.tokens import TokenSigner
 from access.wrapper_client import HttpWrapperClient
@@ -61,6 +65,65 @@ def wrapper_client(wrapper: FakeWrapper) -> HttpWrapperClient:
     return HttpWrapperClient(
         httpx.Client(base_url="http://wrapper:8000", transport=httpx.MockTransport(wrapper.handle))
     )
+
+
+def result_consumer(
+    wrapper: FakeWrapper, producer: Producer, settings: Settings, bootstrap: str = "kafka:9092"
+) -> ResultConsumer:
+    """Консьюмер результатов, который ходит в заглушку обертки. Без `start()` брокер не нужен:
+    `handle()` обрабатывает тело сообщения сам."""
+    client = wrapper_client(wrapper)
+    owner = OwnerActions(
+        client, producer, jobs_topic=settings.jobs_topic, events_topic=settings.events_topic
+    )
+    return ResultConsumer(
+        client,
+        owner,
+        bootstrap_servers=bootstrap,
+        group=settings.consumer_group,
+        topic=settings.results_topic,
+        max_message_bytes=settings.kafka_max_message_bytes,
+        retry_pause=0.2,
+    )
+
+
+METADATA_PATH = "metadata/telegram/чат/фото.jpg.json"
+
+
+def upload_in(wrapper: FakeWrapper, state: str) -> dict:
+    """Загрузка, которую сервис обработки довел до `state`: имя зарезервировано, id файла
+    заблокирован, json записан."""
+    operation_id, file_id = str(uuid.uuid4()), str(uuid.uuid4())
+    operation = {
+        "id": operation_id,
+        "type": "upload",
+        "state": state,
+        "version": 4,
+        "params": {
+            "source": ["telegram", "чат"],
+            "name": "фото.jpg",
+            "stored_name": "фото.jpg",
+            "file_id": file_id,
+            "temp_path": f"temp/{operation_id}/фото.jpg",
+        },
+        "client_id": CLIENT_ID,
+        "client_name": CLIENT_NAME,
+        "deadline": datetime.now(UTC).isoformat(),
+    }
+    wrapper.operations[operation_id] = operation
+    wrapper.reservations[("telegram/чат", "фото.jpg")] = operation_id
+    wrapper.locks[file_id] = operation_id
+    content = {"system": {"file_id": file_id}, "custom": {CLIENT_ID: {"caption": "привет"}}}
+    wrapper.files[METADATA_PATH] = json.dumps(content, ensure_ascii=False).encode()
+    return operation
+
+
+def result(operation: dict, state: str | None = None) -> bytes:
+    """Тело результата задания, каким его шлет сервис обработки."""
+    state = state or operation["state"]
+    return json.dumps(
+        {"format_version": 1, "operation_id": operation["id"], "state": state}
+    ).encode()
 
 
 def build_client(
