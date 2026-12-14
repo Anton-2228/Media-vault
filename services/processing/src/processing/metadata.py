@@ -1,0 +1,93 @@
+"""Json файл с метаинформацией и индексная запись, выведенная из него.
+
+Формат json задает этот сервис, он описан в `README.md`, раздел «Json с метаинформацией».
+Индексная запись выводится только из json: тем же способом индекс строится сканированием
+хранилища (шаг 4.4 дорожной карты).
+"""
+
+from enum import StrEnum
+from typing import Any
+
+from processing.wrapper_client import Operation
+
+
+class ChangeType(StrEnum):
+    """Значение `change_type` в записи истории файла: по одному на изменяющую операцию, кроме
+    удаления — у удаленного файла нет json, в который можно дописать историю."""
+
+    ADDED = "added"
+    REPLACED = "replaced"
+    METADATA_CHANGED = "metadata_changed"
+
+
+def file_path(source: list[str], name: str) -> str:
+    return "/".join(["file_storage", *source, name])
+
+
+def metadata_path(source: list[str], name: str) -> str:
+    return "/".join(["metadata", *source, f"{name}.json"])
+
+
+def upload_json(operation: Operation) -> dict[str, Any]:
+    """Json нового файла. Содержимое зависит только от операции, поэтому повтор шага пишет те
+    же байты: время добавления — момент перехода операции в «в обработке»."""
+    params = operation.params
+    at = operation.state_changed_at.isoformat()
+    client_id = str(operation.client_id)
+    client = {"client_id": client_id, "client_name": operation.client_name}
+    custom = params["metadata"]
+    # Пространство появляется, только если сервис-пользователь прислал хотя бы одно поле.
+    authorship = {
+        client_id: {
+            "client_name": operation.client_name,
+            "keys": {key: {"added_at": at, "modified_at": at} for key in custom},
+        }
+    }
+    return {
+        "system": {
+            "file_id": params["file_id"],
+            "name": params["stored_name"],
+            "extension": params["extension"],
+            "size": params["size"],
+            "sha256": params["sha256"],
+            "source": params["source"],
+            "added_at": at,
+            "added_by": client,
+            "history": [
+                {
+                    "operation_id": str(operation.id),
+                    "change_type": ChangeType.ADDED,
+                    **client,
+                    "changed_at": at,
+                }
+            ],
+            "custom_authorship": authorship if custom else {},
+        },
+        "custom": {client_id: custom} if custom else {},
+    }
+
+
+def index_entry(content: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Индексная запись и строки истории в теле примитива 7 обертки."""
+    system = content["system"]
+    source, name = system["source"], system["name"]
+    history = [
+        {key: row[key] for key in ("operation_id", "change_type", "client_id", "changed_at")}
+        for row in system["history"]
+    ]
+    first, last = history[0], history[-1]
+    entry = {
+        "file_id": system["file_id"],
+        "source": "/".join(source),
+        "name": name,
+        "extension": system["extension"],
+        "file_path": file_path(source, name),
+        "metadata_path": metadata_path(source, name),
+        "size": system["size"],
+        "sha256": system["sha256"],
+        "added_by": first["client_id"],
+        "modified_by": last["client_id"],
+        "added_at": first["changed_at"],
+        "modified_at": last["changed_at"],
+    }
+    return entry, history

@@ -3,4 +3,5 @@ include:
   - services/kafka/compose.yaml
   - services/wrapper/compose.yaml
   - services/access/compose.yaml
+  - services/processing/compose.yaml
   - services/seafile/compose.yaml

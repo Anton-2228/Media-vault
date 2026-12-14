@@ -1,0 +1,389 @@
+"""Выполнение заданий: обработка загрузки, откат шагов, очистка корзины.
+
+Задание несет только id операции и состояние, все параметры берутся из операции. Правила —
+раздел «ОПЕРАЦИИ» спецификации: «Идемпотентность шагов», «Работа с кафкой в сервисе обработки
+файлов», «Откат идет так». Шаг сначала выполняется, потом записывается, поэтому каждый шаг
+перед действием смотрит фактическое состояние хранилища.
+"""
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from datetime import timedelta
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+from processing.kafka import KafkaSendError, Producer
+from processing.metadata import file_path, index_entry, metadata_path, upload_json
+from processing.metrics import JOB_DURATION, LOST_FILES
+from processing.wrapper_client import (
+    Operation,
+    OperationState,
+    StorageRefusedError,
+    WrapperClient,
+    WrapperRefusedError,
+    WrapperUnavailableError,
+)
+
+logger = logging.getLogger(__name__)
+
+RESULT_FORMAT_VERSION = 1
+
+
+class StepType(StrEnum):
+    """Значение `type` в данных шага. `transfer_result` пишет сервис доступа, остальные — этот."""
+
+    TRANSFER_RESULT = "transfer_result"
+    MOVE = "move"
+    WRITE_JSON = "write_json"
+    INDEX_ENTRY = "index_entry"
+    UNDO = "undo"
+
+
+# Вид задания по состоянию из сообщения: метка метрики заданий.
+_KINDS = {
+    OperationState.PROCESSING: "process",
+    OperationState.ROLLING_BACK: "roll_back",
+    OperationState.COMPLETED: "clean_trash",
+}
+
+
+class Outcome(StrEnum):
+    """Исход задания. Оффсет подтверждается при любом, кроме `revoked`."""
+
+    PROCESSED = "processed"
+    PROCESSING_FAILED = "processing_failed"
+    STEPS_ROLLED_BACK = "steps_rolled_back"
+    ROLLBACK_FAILED = "rollback_failed"
+    TRASH_CLEANED = "trash_cleaned"
+    # Операция уже не в состоянии из сообщения.
+    STALE = "stale"
+    # Правило 4а: партиция отозвана.
+    REVOKED = "revoked"
+    # Правило 4б: обертка отказала в записи шага, файловом действии или переходе.
+    STEP_REFUSED = "step_refused"
+    # Правило 5: обертка или хранилище недоступны.
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    # Ошибка в коде или в данных, которую задание не умеет обработать.
+    ERROR = "error"
+
+
+class StepError(Exception):
+    """Ошибка шага: данные не такие, каких ждет шаг, или задание не уложилось в срок."""
+
+
+class _Revoked(Exception):
+    """Партиция отозвана: задание прерывается без записи шага, перехода и результата."""
+
+
+def _temp_directory(operation_id: UUID) -> str:
+    return f"temp/{operation_id}"
+
+
+class _Job:
+    """Одно выполнение задания. Действия идут с номером следующего шага и состоянием
+    операции: обертка откажет, если шаг уже записал другой исполнитель."""
+
+    def __init__(
+        self,
+        wrapper: WrapperClient,
+        operation: Operation,
+        cancelled: threading.Event,
+        deadline: float,
+    ) -> None:
+        self.operation = operation
+        self.steps = wrapper.list_steps(operation.id)
+        self._wrapper = wrapper
+        self._cancelled = cancelled
+        self._deadline = deadline
+
+    def _action(self) -> dict[str, Any]:
+        """Условие файлового действия. Правило 4а: после отзыва партиции задание не делает
+        больше ни одного действия, в том числе следующего действия того же шага."""
+        self.check_revoked()
+        return {"expected_state": self.operation.state, "step_number": len(self.steps) + 1}
+
+    @property
+    def _context(self) -> dict[str, Any]:
+        return {"operation_id": self.operation.id, "step_number": len(self.steps) + 1}
+
+    def check_revoked(self) -> None:
+        if self._cancelled.is_set():
+            raise _Revoked
+
+    def start_step(self) -> None:
+        self.check_revoked()
+        if time.monotonic() > self._deadline:
+            raise StepError("job exceeded its maximum duration")
+
+    def record(self, data: dict[str, Any]) -> None:
+        # Правило 4а: выполненный шаг после отзыва партиции не записывается.
+        self.check_revoked()
+        number = len(self.steps) + 1
+        self.steps.append(
+            self._wrapper.add_step(
+                self.operation.id, number=number, expected_state=self.operation.state, data=data
+            )
+        )
+
+    def move(self, source: str, target: str) -> None:
+        """Перемещение по правилам идемпотентности: смотрит оба пути, прежде чем действовать."""
+        # Чтения путей не атомарны: другой исполнитель того же шага может переместить файл, а
+        # затем удалить исходный, между нашими чтениями и действием. Тогда проверка повторяется;
+        # больше двух изменений он не сделает.
+        for _ in range(3):
+            source_info = self._wrapper.file_info(source)
+            target_info = self._wrapper.file_info(target)
+            if target_info.exists and not source_info.exists:
+                return
+            if not source_info.exists:
+                LOST_FILES.inc()
+                logger.error(
+                    "file is lost: neither path holds it",
+                    extra=self._context | {"source": source, "target": target},
+                )
+                raise StepError("file is lost: neither path holds it")
+            try:
+                if not target_info.exists:
+                    self._wrapper.move(
+                        self.operation.id, source=source, target=target, **self._action()
+                    )
+                    return
+                # Размеры одного и того же файла совпадают при любом порядке чтений.
+                if source_info.size != target_info.size:
+                    raise StepError("source and target hold different files")
+                source_info = self._wrapper.file_info(source, sha256=True)
+                target_info = self._wrapper.file_info(target, sha256=True)
+                if not (source_info.exists and target_info.exists):
+                    continue
+                if source_info.sha256 != target_info.sha256:
+                    raise StepError("source and target hold different files")
+                self._wrapper.delete_file(self.operation.id, path=source, **self._action())
+                return
+            except StorageRefusedError:
+                continue
+        raise StepError("paths keep changing during the move")
+
+    def write_json(self, path: str, content: dict[str, Any]) -> None:
+        self._refusal_is_step_error(self._wrapper.write_json, path=path, content=content)
+
+    def delete_file(self, path: str) -> None:
+        self._refusal_is_step_error(self._wrapper.delete_file, path=path)
+
+    def delete_directory(self, path: str) -> None:
+        self._refusal_is_step_error(self._wrapper.delete_directory, path=path)
+
+    def _refusal_is_step_error(self, action: Callable[..., None], **body: Any) -> None:
+        try:
+            action(self.operation.id, **self._action(), **body)
+        except StorageRefusedError as refusal:
+            raise StepError(f"file storage refused: {refusal.reason}") from refusal
+
+    def set_index_entry(
+        self, data: dict[str, Any], entry: dict[str, Any], history: list[dict[str, Any]]
+    ) -> None:
+        """Индексная запись и шаг записываются одной транзакцией обертки."""
+        self.check_revoked()
+        number = len(self.steps) + 1
+        self.steps.append(
+            self._wrapper.set_index_entry(
+                self.operation.id,
+                number=number,
+                expected_state=self.operation.state,
+                data=data,
+                entry=entry,
+                history=history,
+            )
+        )
+
+    def delete_index_entry(self, data: dict[str, Any], file_id: UUID) -> None:
+        self.check_revoked()
+        number = len(self.steps) + 1
+        self.steps.append(
+            self._wrapper.delete_index_entry(
+                self.operation.id,
+                number=number,
+                expected_state=self.operation.state,
+                data=data,
+                file_id=file_id,
+            )
+        )
+
+
+class JobRunner:
+    """Выполняет задание по id операции и состоянию из сообщения и отправляет результат."""
+
+    def __init__(
+        self,
+        wrapper: WrapperClient,
+        producer: Producer,
+        *,
+        results_topic: str,
+        max_duration: timedelta,
+    ) -> None:
+        self._wrapper = wrapper
+        self._producer = producer
+        self._results_topic = results_topic
+        self._max_duration = max_duration.total_seconds()
+
+    def run(self, operation_id: UUID, state: str, cancelled: threading.Event) -> Outcome:
+        started = time.monotonic()
+        context: dict[str, Any] = {"operation_id": operation_id, "job_state": state}
+        try:
+            outcome = self._run(operation_id, state, cancelled, started, context)
+        except _Revoked:
+            outcome = Outcome.REVOKED
+            logger.warning("job interrupted: partition revoked", extra=context)
+        except WrapperRefusedError as refusal:
+            # Шаг записал или операцию перевел другой исполнитель: задание ведет он.
+            outcome = Outcome.STEP_REFUSED
+            logger.warning(
+                "job stopped: knowledge base refused", extra=context | {"reason": refusal.reason}
+            )
+        except WrapperUnavailableError as error:
+            # Операцию подхватит повторная отправка задания сервисом доступа.
+            outcome = Outcome.STORAGE_UNAVAILABLE
+            logger.error(
+                "job stopped: storage is unavailable", extra=context | {"error": str(error)}
+            )
+        except Exception:
+            outcome = Outcome.ERROR
+            logger.exception("job failed", extra=context)
+        JOB_DURATION.labels(_KINDS.get(state, "unknown"), outcome).observe(
+            time.monotonic() - started
+        )
+        return outcome
+
+    def _run(
+        self,
+        operation_id: UUID,
+        state: str,
+        cancelled: threading.Event,
+        started: float,
+        context: dict[str, Any],
+    ) -> Outcome:
+        if cancelled.is_set():
+            raise _Revoked
+        operation = self._wrapper.get_operation(operation_id)
+        context["client_id"] = operation.client_id
+        if operation.state != state:
+            logger.warning("stale job", extra=context | {"state": operation.state})
+            return Outcome.STALE
+
+        if state == OperationState.COMPLETED:
+            # Очистка корзины шагом не является: обертка проверяет только состояние.
+            self._wrapper.clean_trash(operation.id)
+            logger.info("operation trash cleaned", extra=context)
+            self._send_result(operation, context)
+            return Outcome.TRASH_CLEANED
+
+        job = _Job(self._wrapper, operation, cancelled, started + self._max_duration)
+        if state == OperationState.PROCESSING:
+            return self._process(job, context)
+        if state == OperationState.ROLLING_BACK:
+            return self._roll_back(job, context)
+        raise ValueError(f"no job for state {state}")
+
+    def _process(self, job: _Job, context: dict[str, Any]) -> Outcome:
+        try:
+            if job.operation.type != "upload":
+                raise StepError(f"no processing for operation type {job.operation.type}")
+            steps = self._upload_steps(job)
+            # Шаги сервиса обработки идут после шагов сервиса доступа: продолжаем с первого
+            # незаписанного.
+            done = sum(1 for step in job.steps if step.data["type"] != StepType.TRANSFER_RESULT)
+            for step in steps[done:]:
+                job.start_step()
+                step()
+        except StepError as error:
+            logger.warning("processing step failed", extra=context | {"error": str(error)})
+            return self._finish(job, OperationState.PROCESSING_FAILED, context)
+        return self._finish(job, OperationState.PROCESSED, context)
+
+    def _upload_steps(self, job: _Job) -> list[Callable[[], None]]:
+        operation = job.operation
+        params = operation.params
+        temp_path = params["temp_path"]
+        target = file_path(params["source"], params["stored_name"])
+        json_path = metadata_path(params["source"], params["stored_name"])
+        content = upload_json(operation)
+
+        def move() -> None:
+            job.move(temp_path, target)
+            # Перемещение директорию временного хранения не удаляет.
+            job.delete_directory(_temp_directory(operation.id))
+            job.record({"type": StepType.MOVE, "source": temp_path, "target": target})
+
+        def write_json() -> None:
+            job.write_json(json_path, content)
+            job.record({"type": StepType.WRITE_JSON, "path": json_path})
+
+        def set_index_entry() -> None:
+            entry, history = index_entry(content)
+            data = {"type": StepType.INDEX_ENTRY, "action": "create", "file_id": entry["file_id"]}
+            job.set_index_entry(data, entry, history)
+
+        return [move, write_json, set_index_entry]
+
+    def _roll_back(self, job: _Job, context: dict[str, Any]) -> Outcome:
+        undone = {step.data["step"] for step in job.steps if step.data["type"] == StepType.UNDO}
+        to_undo = [
+            step
+            for step in reversed(job.steps)
+            if step.data["type"] != StepType.UNDO and step.number not in undone
+        ]
+        try:
+            for step in to_undo:
+                job.start_step()
+                self._undo(job, step.number, step.data)
+        except StepError as error:
+            # Операция остается в «откатывается»: сервис доступа повторит откат позже.
+            logger.warning("rollback step failed", extra=context | {"error": str(error)})
+            job.check_revoked()
+            self._send_result(job.operation, context)
+            return Outcome.ROLLBACK_FAILED
+        return self._finish(job, OperationState.STEPS_ROLLED_BACK, context)
+
+    def _undo(self, job: _Job, number: int, data: dict[str, Any]) -> None:
+        """Отменить шаг и записать отмену. Повторная отмена отмененного не ошибка."""
+        undo = {"type": StepType.UNDO, "step": number}
+        match data["type"]:
+            case StepType.TRANSFER_RESULT:
+                # Файл во временном хранилище записал gateway, а удаляет этот сервис.
+                if data["result"] == "completed":
+                    job.delete_directory(_temp_directory(job.operation.id))
+                job.record(undo)
+            case StepType.MOVE:
+                job.move(data["target"], data["source"])
+                job.record(undo)
+            case StepType.WRITE_JSON:
+                # Прежний json, если он был, лежит в корзине и вернется отменой своего шага.
+                job.delete_file(data["path"])
+                job.record(undo)
+            case StepType.INDEX_ENTRY if data["action"] == "create":
+                job.delete_index_entry(undo, UUID(data["file_id"]))
+            case _:
+                raise StepError(f"step {number} cannot be undone: {data}")
+
+    def _finish(self, job: _Job, new_state: OperationState, context: dict[str, Any]) -> Outcome:
+        job.check_revoked()
+        operation = self._wrapper.transition(job.operation, new_state)
+        logger.info("operation transitioned", extra=context | {"to_state": new_state})
+        self._send_result(operation, context)
+        return Outcome(new_state)
+
+    def _send_result(self, operation: Operation, context: dict[str, Any]) -> None:
+        result = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "operation_id": str(operation.id),
+            "state": operation.state,
+        }
+        try:
+            self._producer.send(self._results_topic, operation.id, result)
+        except KafkaSendError as error:
+            # Операцию подхватит периодическая задача сервиса доступа по времени в состоянии.
+            logger.error("result not sent to kafka", extra=context | {"error": str(error)})
+            return
+        logger.info("result sent", extra=context | {"state": operation.state})
