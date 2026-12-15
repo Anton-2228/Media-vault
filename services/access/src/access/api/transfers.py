@@ -10,7 +10,7 @@ from fastapi import APIRouter, Header, Response, status
 from pydantic import BaseModel
 
 from access.api.dependencies import TransfersDependency
-from access.transfers import TransferResult
+from access.owner import TransferResult
 
 router = APIRouter()
 

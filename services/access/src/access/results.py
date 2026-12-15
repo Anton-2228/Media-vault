@@ -15,17 +15,9 @@ from pydantic import BaseModel, ValidationError
 
 from access.kafka import KafkaSendError
 from access.owner import OwnerActions
-from access.wrapper_client import OperationState, WrapperClient, WrapperUnavailableError
+from access.wrapper_client import WrapperClient, WrapperUnavailableError
 
 logger = logging.getLogger(__name__)
-
-# Результаты, по которым действует владелец. Остальные (`rolling_back`, `completed`) подтверждаются
-# без действий.
-_OWNER_STATES = {
-    OperationState.PROCESSED,
-    OperationState.PROCESSING_FAILED,
-    OperationState.STEPS_ROLLED_BACK,
-}
 
 
 class ResultMessage(BaseModel):
@@ -90,13 +82,8 @@ class ResultConsumer:
                     "stale result",
                     extra=context | {"state": operation.state, "result": result.state},
                 )
-            elif result.state in _OWNER_STATES:
-                self._owner.act(operation)
             else:
-                # shortcut: счет попыток отката и подтверждение очистки корзины добавит 2.4в.
-                logger.info(
-                    "result acknowledged without action", extra=context | {"result": result.state}
-                )
+                self._owner.act(operation)
         except (WrapperUnavailableError, KafkaSendError) as error:
             logger.error(
                 "owner action not finished, result will be retried",

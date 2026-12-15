@@ -1,7 +1,7 @@
 import json
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 import httpx2 as httpx
@@ -73,12 +73,9 @@ def result_consumer(
     """Консьюмер результатов, который ходит в заглушку обертки. Без `start()` брокер не нужен:
     `handle()` обрабатывает тело сообщения сам."""
     client = wrapper_client(wrapper)
-    owner = OwnerActions(
-        client, producer, jobs_topic=settings.jobs_topic, events_topic=settings.events_topic
-    )
     return ResultConsumer(
         client,
-        owner,
+        OwnerActions.from_settings(client, producer, settings),
         bootstrap_servers=bootstrap,
         group=settings.consumer_group,
         topic=settings.results_topic,
@@ -90,10 +87,11 @@ def result_consumer(
 METADATA_PATH = "metadata/telegram/чат/фото.jpg.json"
 
 
-def upload_in(wrapper: FakeWrapper, state: str) -> dict:
-    """Загрузка, которую сервис обработки довел до `state`: имя зарезервировано, id файла
-    заблокирован, json записан."""
+def upload_in(wrapper: FakeWrapper, state: str, *, in_state_for: float = 0) -> dict:
+    """Загрузка, переданная целиком и доведенная до `state` `in_state_for` секунд назад: имя
+    зарезервировано, id файла заблокирован, шаг результата передачи записан, json записан."""
     operation_id, file_id = str(uuid.uuid4()), str(uuid.uuid4())
+    now = datetime.now(UTC)
     operation = {
         "id": operation_id,
         "type": "upload",
@@ -108,9 +106,21 @@ def upload_in(wrapper: FakeWrapper, state: str) -> dict:
         },
         "client_id": CLIENT_ID,
         "client_name": CLIENT_NAME,
-        "deadline": datetime.now(UTC).isoformat(),
+        "deadline": now.isoformat(),
+        "state_changed_at": (now - timedelta(seconds=in_state_for)).isoformat(),
+        "attempts": 0,
+        "resends": 0,
+        "next_attempt_at": None,
+        "trash_cleaned": False,
     }
     wrapper.operations[operation_id] = operation
+    wrapper.steps[operation_id] = [
+        {
+            "id": str(uuid.uuid4()),
+            "number": 1,
+            "data": {"type": "transfer_result", "result": "completed"},
+        }
+    ]
     wrapper.reservations[("telegram/чат", "фото.jpg")] = operation_id
     wrapper.locks[file_id] = operation_id
     content = {"system": {"file_id": file_id}, "custom": {CLIENT_ID: {"caption": "привет"}}}

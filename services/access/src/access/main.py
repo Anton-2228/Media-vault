@@ -30,9 +30,7 @@ def create_app(
 ) -> FastAPI:
     """`consume_results` запускает консьюмер результатов заданий вместе с сервисом. Тесты
     эндпоинтов обходятся без него и без кафки."""
-    owner = OwnerActions(
-        wrapper, producer, jobs_topic=settings.jobs_topic, events_topic=settings.events_topic
-    )
+    owner = OwnerActions.from_settings(wrapper, producer, settings)
     consumer = ResultConsumer(
         wrapper,
         owner,

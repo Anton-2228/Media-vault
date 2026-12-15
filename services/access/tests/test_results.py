@@ -2,6 +2,8 @@
 
 import json
 import logging
+import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import (
@@ -11,10 +13,13 @@ from conftest import (
     RecordingProducer,
     result,
     result_consumer,
+    upload_body,
     upload_in,
 )
 from fake_wrapper import FakeWrapper
+from fastapi.testclient import TestClient
 
+from access.metrics import OPERATIONS_STUCK_IN_ROLLBACK
 from access.results import ResultConsumer
 from access.settings import Settings
 
@@ -151,17 +156,107 @@ def test_stale_result_changes_nothing(
     assert [r.message for r in caplog.records] == ["stale result"]
 
 
-@pytest.mark.parametrize("state", ["rolling_back", "completed"])
-def test_results_left_to_the_next_substep_are_acknowledged_without_action(
-    results: ResultConsumer, wrapper: FakeWrapper, producer: RecordingProducer, state: str
+def test_failed_rollback_attempt_is_counted_and_scheduled_without_a_job(
+    results: ResultConsumer, wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings
 ):
-    operation = upload_in(wrapper, state)
-    before = dict(operation)
+    operation = upload_in(wrapper, "rolling_back")
+    operation["resends"] = 2
 
     assert results.handle(result(operation)) is True
 
-    assert operation == before
+    assert operation["state"] == "rolling_back"
+    assert operation["attempts"] == 1
+    # Следующая попытка — через начальный интервал, удвоенный за каждый прошлый повтор.
+    delay = datetime.fromisoformat(operation["next_attempt_at"]) - datetime.now(UTC)
+    expected = timedelta(seconds=settings.resend_delay * 4)
+    assert expected - timedelta(seconds=5) < delay <= expected
     assert producer.messages == []
+
+
+def test_redelivered_failed_rollback_result_is_counted_once(
+    results: ResultConsumer, wrapper: FakeWrapper, settings: Settings
+):
+    operation = upload_in(wrapper, "rolling_back")
+    message = result(operation)
+
+    for _ in range(settings.max_rollback_attempts + 1):
+        assert results.handle(message) is True
+
+    assert operation["state"] == "rolling_back"
+    assert operation["attempts"] == 1
+
+    # Результат следующего задания на откат засчитывается.
+    operation["resends"] = 1
+    assert results.handle(result(operation)) is True
+    assert operation["attempts"] == 2
+
+
+def test_repeated_rollback_errors_lead_to_needs_intervention_after_the_allowed_attempts(
+    results: ResultConsumer,
+    wrapper: FakeWrapper,
+    settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+):
+    operation = upload_in(wrapper, "rolling_back")
+    stuck = OPERATIONS_STUCK_IN_ROLLBACK._value.get()
+
+    for _ in range(settings.max_rollback_attempts - 1):
+        assert results.handle(result(operation)) is True
+        # Следующую попытку отправляет задача повторной отправки.
+        operation["resends"] += 1
+    assert operation["state"] == "rolling_back"
+    assert operation["attempts"] == settings.max_rollback_attempts - 1
+
+    assert results.handle(result(operation)) is True
+
+    assert operation["state"] == "needs_intervention"
+    # Блокировка и резервирование остаются, пока операцию не разберет человек.
+    assert wrapper.locks and wrapper.reservations
+    assert OPERATIONS_STUCK_IN_ROLLBACK._value.get() == stuck + 1
+    [error] = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert error.message == "rollback attempts exhausted, operation needs intervention"
+    assert error.operation_id == uuid.UUID(operation["id"])
+
+
+def test_trash_cleaning_result_confirms_the_cleaning(
+    results: ResultConsumer, wrapper: FakeWrapper, producer: RecordingProducer
+):
+    operation = upload_in(wrapper, "completed")
+
+    assert results.handle(result(operation)) is True
+
+    assert operation["trash_cleaned"] is True
+    assert operation["state"] == "completed"
+    assert producer.messages == []
+
+
+def test_completed_transfer_then_rollback_sends_a_rollback_job_and_ends_rolled_back(
+    client: TestClient,
+    results: ResultConsumer,
+    wrapper: FakeWrapper,
+    producer: RecordingProducer,
+    settings: Settings,
+):
+    response = client.post("/uploads", json=upload_body(client))
+    operation_id, token = response.json()["operation_id"], response.json()["upload_token"]
+    headers = {"X-Transfer-Token": token, "Content-Length": "3"}
+    assert client.put("/ext-authz/transfers/upload", headers=headers).status_code == 200
+    body = {"action": "upload", "result": "completed"}
+    assert client.post(f"/transfers/{operation_id}/result", json=body).status_code == 204
+    operation = wrapper.operations[operation_id]
+    # Сервис обработки не смог выполнить шаг.
+    operation["state"] = "processing_failed"
+
+    assert results.handle(result(operation)) is True
+
+    assert operation["state"] == "rolling_back"
+    assert sent(producer, settings.jobs_topic)[-1]["state"] == "rolling_back"
+
+    operation["state"] = "steps_rolled_back"
+    assert results.handle(result(operation)) is True
+
+    assert operation["state"] == "rolled_back"
+    assert wrapper.reservations == {} and wrapper.locks == {}
 
 
 def test_unavailable_wrapper_leaves_the_result_uncommitted(

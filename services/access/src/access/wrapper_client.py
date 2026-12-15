@@ -31,6 +31,7 @@ class OperationState(StrEnum):
     STEPS_ROLLED_BACK = "steps_rolled_back"
     COMPLETED = "completed"
     ROLLED_BACK = "rolled_back"
+    NEEDS_INTERVENTION = "needs_intervention"
 
 
 class Operation(BaseModel):
@@ -44,6 +45,18 @@ class Operation(BaseModel):
     client_id: UUID
     client_name: str
     deadline: datetime
+    # Служебные поля, которые ведет сервис доступа: README.md обертки, «Служебные поля».
+    attempts: int = 0
+    resends: int = 0
+    next_attempt_at: datetime | None = None
+    trash_cleaned: bool = False
+
+
+class Batch(BaseModel):
+    """Порция выборки и число всех подходящих операций."""
+
+    total: int
+    operations: list[Operation]
 
 
 class Step(BaseModel):
@@ -139,6 +152,26 @@ class WrapperClient(ABC):
     @abstractmethod
     def transition(self, operation: Operation, new_state: OperationState) -> Operation:
         """Примитив 2: compare-and-set из состояния и версии `operation` в `new_state`."""
+
+    @abstractmethod
+    def set_service_fields(self, operation: Operation, **fields: Any) -> Operation:
+        """Примитив 10: изменить служебные поля, если операция все еще в своем состоянии.
+        Состояние и версию не меняет."""
+
+    @abstractmethod
+    def select(
+        self,
+        states: Collection[OperationState],
+        *,
+        types: Collection[OperationType] | None = None,
+        deadline_passed: bool = False,
+        in_state_for: float | None = None,
+        attempt_due_after: float | None = None,
+        trash_cleaned: bool | None = None,
+        limit: int | None = None,
+    ) -> Batch:
+        """Выборка порцией для периодических задач, самые давние первыми. Длительности — в
+        секундах, время сравнивается по часам базы. Без `limit` — порция по умолчанию обертки."""
 
     @abstractmethod
     def complete(self, operation: Operation) -> Operation:
@@ -272,6 +305,41 @@ class HttpWrapperClient(WrapperClient):
             },
         )
         return Operation.model_validate(response.json())
+
+    def set_service_fields(self, operation: Operation, **fields: Any) -> Operation:
+        fields = {
+            key: value.isoformat() if isinstance(value, datetime) else value
+            for key, value in fields.items()
+        }
+        response = self._request(
+            "POST",
+            f"/operations/{operation.id}/service-fields",
+            {"expected_state": operation.state, "fields": fields},
+        )
+        return Operation.model_validate(response.json())
+
+    def select(
+        self,
+        states: Collection[OperationState],
+        *,
+        types: Collection[OperationType] | None = None,
+        deadline_passed: bool = False,
+        in_state_for: float | None = None,
+        attempt_due_after: float | None = None,
+        trash_cleaned: bool | None = None,
+        limit: int | None = None,
+    ) -> Batch:
+        conditions = {
+            "states": list(states),
+            "types": list(types) if types is not None else None,
+            "deadline_passed": deadline_passed,
+            "in_state_for": in_state_for,
+            "attempt_due_after": attempt_due_after,
+            "trash_cleaned": trash_cleaned,
+            "limit": limit,
+        }
+        body = {key: value for key, value in conditions.items() if value is not None}
+        return Batch.model_validate(self._request("POST", "/operations/select", body).json())
 
     def complete(self, operation: Operation) -> Operation:
         return self._finish(operation, "complete")

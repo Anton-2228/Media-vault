@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx2 as httpx
 
@@ -42,6 +42,12 @@ class FakeWrapper:
                 return self._delete_expired()
             case "POST", ["operations"]:
                 return self._create(body)
+            case "POST", ["operations", "select"]:
+                return self._select(body)
+            case "POST", ["operations", operation_id, "service-fields"] if (
+                operation_id in self.operations
+            ):
+                return self._set_service_fields(operation_id, body)
             case "PUT", ["operations", operation_id, "tokens"]:
                 return self._replace_tokens(operation_id, body["tokens"])
             case "POST", ["tokens", "start-upload"]:
@@ -124,7 +130,9 @@ class FakeWrapper:
             "version": 1,
             "state_changed_at": now,
             "attempts": 0,
+            "resends": 0,
             "next_attempt_at": None,
+            "trash_cleaned": False,
             "created_at": now,
         }
         self.operations[body["id"]] = operation
@@ -152,7 +160,7 @@ class FakeWrapper:
         if operation["state"] != "created":
             return _refused("state_mismatch", operation)
         self.tokens[operation_id].remove(body["token"])
-        operation |= {"state": "uploading", "version": operation["version"] + 1}
+        _move(operation, "uploading")
         operation["deadline"] = body["deadline"]
         return httpx.Response(200, json=operation)
 
@@ -181,7 +189,7 @@ class FakeWrapper:
             return _refused("state_mismatch", operation)
         if operation["version"] != body["expected_version"]:
             return _refused("version_mismatch", operation)
-        operation |= {"state": body["new_state"], "version": operation["version"] + 1}
+        _move(operation, body["new_state"])
         return httpx.Response(200, json=operation)
 
     def _finish(self, operation_id: str, action: str, body: dict) -> httpx.Response:
@@ -196,6 +204,58 @@ class FakeWrapper:
         self.locks = {k: v for k, v in self.locks.items() if v != operation_id}
         if action == "roll-back":
             self.tokens.pop(operation_id, None)
-        new_state = "completed" if action == "complete" else "rolled_back"
-        operation |= {"state": new_state, "version": operation["version"] + 1}
+        _move(operation, "completed" if action == "complete" else "rolled_back")
         return httpx.Response(200, json=operation)
+
+    def _set_service_fields(self, operation_id: str, body: dict) -> httpx.Response:
+        operation = self.operations[operation_id]
+        if operation["state"] != body["expected_state"]:
+            return _refused("state_mismatch", operation)
+        operation |= body["fields"]
+        return httpx.Response(200, json=operation)
+
+    def _select(self, body: dict) -> httpx.Response:
+        """Выборка по условиям из README.md обертки, время — по часам теста."""
+        now = datetime.now(UTC)
+
+        def ago(operation: dict, seconds: float) -> bool:
+            changed = datetime.fromisoformat(operation["state_changed_at"])
+            return changed + timedelta(seconds=seconds) <= now
+
+        def matches(operation: dict) -> bool:
+            if operation["state"] not in body["states"]:
+                return False
+            if body.get("types") is not None and operation["type"] not in body["types"]:
+                return False
+            if body.get("deadline_passed") and datetime.fromisoformat(operation["deadline"]) > now:
+                return False
+            if body.get("in_state_for") is not None and not ago(operation, body["in_state_for"]):
+                return False
+            if body.get("attempt_due_after") is not None:
+                next_attempt = operation.get("next_attempt_at")
+                if next_attempt is None:
+                    if not ago(operation, body["attempt_due_after"]):
+                        return False
+                elif datetime.fromisoformat(next_attempt) > now:
+                    return False
+            trash_cleaned = body.get("trash_cleaned")
+            return trash_cleaned is None or operation.get("trash_cleaned") == trash_cleaned
+
+        found = sorted(
+            (operation for operation in self.operations.values() if matches(operation)),
+            key=lambda operation: operation["state_changed_at"],
+        )
+        batch = found[: body.get("limit", 100)]
+        return httpx.Response(200, json={"total": len(found), "operations": batch})
+
+
+def _move(operation: dict, state: str) -> None:
+    """Переход, как его делает обертка: версия растет, время перехода записано, число повторов
+    и время следующей попытки сброшены."""
+    operation |= {
+        "state": state,
+        "version": operation["version"] + 1,
+        "state_changed_at": datetime.now(UTC).isoformat(),
+        "resends": 0,
+        "next_attempt_at": None,
+    }

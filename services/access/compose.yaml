@@ -31,5 +31,5 @@ services:
     environment: *access-environment
     # Файл расписания — во временной директории: рабочая директория образа не пишется.
     command:
-      ["celery", "-A", "access.worker", "--quiet", "beat", "--schedule", "/tmp/celerybeat-schedule"]
+      ["celery", "-A", "access.beat", "--quiet", "beat", "--schedule", "/tmp/celerybeat-schedule"]
     restart: unless-stopped

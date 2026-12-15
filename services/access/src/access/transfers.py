@@ -7,12 +7,11 @@
 
 import logging
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from uuid import UUID, uuid5
 
 from access.metrics import TOKENS_BAD_SIGNATURE
 from access.operations import RejectedError
-from access.owner import OwnerActions
+from access.owner import TRANSFER_STEP, OwnerActions, TransferResult
 from access.tokens import TokenSigner
 from access.wrapper_client import (
     Operation,
@@ -23,14 +22,6 @@ from access.wrapper_client import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Значение `type` в данных шага, которым записан результат передачи.
-TRANSFER_STEP = "transfer_result"
-
-
-class TransferResult(StrEnum):
-    COMPLETED = "completed"
-    ABORTED = "aborted"
 
 
 class TransfersService:
@@ -98,21 +89,16 @@ class TransfersService:
         try:
             step = self._record_step(operation, action, result, reason)
             # Записанный шаг — истина: результат из повтора сообщения его не меняет.
-            completed = step.data["result"] == TransferResult.COMPLETED
-            new_state = OperationState.PROCESSING if completed else OperationState.ROLLING_BACK
-            operation = self._wrapper.transition(operation, new_state)
+            logger.info("transfer result recorded", extra=context | {"result": step.data["result"]})
+            if step.data["result"] == TransferResult.COMPLETED:
+                self._owner.send_job(self._wrapper.transition(operation, OperationState.PROCESSING))
+            else:
+                self._owner.roll_back(operation)
         except WrapperRefusedError as refusal:
             # Операцию вывел одновременный повтор сообщения или периодическая задача.
             logger.info(
                 "operation left uploading concurrently", extra=context | {"reason": refusal.reason}
             )
-            return
-        logger.info(
-            "transfer result recorded",
-            extra=context | {"result": step.data["result"], "to_state": new_state},
-        )
-        if completed:
-            self._owner.send_job(operation)
 
     def _record_step(
         self, operation: Operation, action: str, result: TransferResult, reason: str | None

@@ -160,14 +160,16 @@ def test_completed_transfer_moves_the_operation_to_processing_and_sends_one_job(
     ]
 
 
-def test_aborted_transfer_rolls_the_operation_back(
+def test_aborted_transfer_is_rolled_back_without_a_rollback_job(
     client: TestClient, wrapper: FakeWrapper, producer: RecordingProducer
 ):
     operation_id = uploading(client)
 
     assert report(client, operation_id, "aborted", "hash_mismatch").status_code == 204
 
-    assert wrapper.operations[operation_id]["state"] == "rolling_back"
+    # Оборванная передача следов в хранилище не оставляет: сервису обработки отменять нечего.
+    assert wrapper.operations[operation_id]["state"] == "rolled_back"
+    assert wrapper.reservations == {} and wrapper.locks == {}
     [step] = wrapper.steps[operation_id]
     assert step["data"]["result"] == "aborted"
     assert step["data"]["reason"] == "hash_mismatch"
@@ -194,13 +196,13 @@ def test_result_recorded_before_a_crash_is_finished_by_the_repeated_message(
 ):
     operation_id = uploading(client)
     # Сервис доступа записал шаг и упал до перевода: операция все еще в `uploading`.
-    report(client, operation_id, "aborted")
-    wrapper.operations[operation_id]["state"] = "uploading"
+    data = {"type": "transfer_result", "action": "upload", "result": "aborted", "reason": None}
+    wrapper.steps[operation_id] = [{"id": str(uuid.uuid4()), "number": 1, "data": data}]
 
     assert report(client, operation_id, "completed").status_code == 204
 
     # Записанный результат — истина, второй шаг не появился.
-    assert wrapper.operations[operation_id]["state"] == "rolling_back"
+    assert wrapper.operations[operation_id]["state"] == "rolled_back"
     assert len(wrapper.steps[operation_id]) == 1
     assert producer.messages == []
 

@@ -1,33 +1,67 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from celery import Celery
-from conftest import wrapper_client
+from conftest import (
+    RecordingProducer,
+    result,
+    result_consumer,
+    upload_body,
+    upload_in,
+    wrapper_client,
+)
 from fake_wrapper import FakeWrapper
+from fastapi.testclient import TestClient
 
+from access.metrics import JOBS_RESENT, JOBS_STUCK, OPERATIONS_PICKED_UP, TRASH_UNCLEANED
+from access.owner import OwnerActions
 from access.settings import Settings
-from access.tasks import create_celery
+from access.tasks import create_celery, register_tasks
 
 
-def celery(wrapper: FakeWrapper, settings: Settings) -> Celery:
-    return create_celery(settings, wrapper_client(wrapper))
+@pytest.fixture
+def owner(wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings) -> OwnerActions:
+    return OwnerActions.from_settings(wrapper_client(wrapper), producer, settings)
+
+
+def celery(wrapper: FakeWrapper, settings: Settings, owner: OwnerActions) -> Celery:
+    app = create_celery(settings)
+    register_tasks(app, settings, wrapper_client(wrapper), owner)
+    return app
+
+
+def run(app: Celery, name: str) -> None:
+    # apply выполняет задачу в этом процессе, без брокера.
+    app.tasks[f"access.{name}"].apply().get()
+
+
+def jobs(producer: RecordingProducer, settings: Settings) -> list[dict]:
+    return [message for topic, _, message in producer.messages if topic == settings.jobs_topic]
 
 
 def test_tasks_go_to_the_own_queue_and_are_acknowledged_after_execution(
-    wrapper: FakeWrapper, settings: Settings
+    wrapper: FakeWrapper, settings: Settings, owner: OwnerActions
 ):
-    app = celery(wrapper, settings.model_copy(update={"expired_ids_cleanup_interval": 15}))
+    settings = settings.model_copy(
+        update={"expired_ids_cleanup_interval": 15, "operations_check_interval": 5}
+    )
+    app = celery(wrapper, settings, owner)
 
     assert app.conf.task_default_queue == "access"
     assert app.conf.task_acks_late is True
-    assert app.conf.beat_schedule["delete-expired-operation-ids"] == {
-        "task": "access.delete_expired_operation_ids",
-        "schedule": 15,
+    assert app.conf.worker_pool == "threads"
+    schedule = {entry["task"]: entry["schedule"] for entry in app.conf.beat_schedule.values()}
+    assert schedule == {
+        "access.delete_expired_operation_ids": 15,
+        "access.roll_back_expired": 5,
+        "access.act_for_lost_results": 5,
+        "access.resend_jobs": 5,
     }
 
 
 def test_expired_ids_are_deleted_and_a_repeat_changes_nothing(
-    wrapper: FakeWrapper, settings: Settings
+    wrapper: FakeWrapper, settings: Settings, owner: OwnerActions
 ):
     now = datetime.now(UTC)
     expired, alive = str(uuid.uuid4()), str(uuid.uuid4())
@@ -37,11 +71,211 @@ def test_expired_ids_are_deleted_and_a_repeat_changes_nothing(
             "client_id": str(uuid.uuid4()),
             "expires_at": expires_at.isoformat(),
         }
-    task = celery(wrapper, settings).tasks["access.delete_expired_operation_ids"]
+    app = celery(wrapper, settings, owner)
 
-    # apply выполняет задачу в этом процессе, без брокера.
-    task.apply().get()
-    task.apply().get()
+    run(app, "delete_expired_operation_ids")
+    run(app, "delete_expired_operation_ids")
 
     assert set(wrapper.issued) == {alive}
     assert wrapper.calls("POST", "/issued-ids/delete-expired") == 2
+
+
+def test_upload_expired_in_created_ends_rolled_back_with_name_lock_and_token_released(
+    client: TestClient,
+    wrapper: FakeWrapper,
+    producer: RecordingProducer,
+    settings: Settings,
+    owner: OwnerActions,
+):
+    expired = client.post("/uploads", json=upload_body(client)).json()["operation_id"]
+    alive = client.post("/uploads", json=upload_body(client, name="другое.jpg")).json()
+    past = datetime.now(UTC) - timedelta(seconds=1)
+    wrapper.operations[expired]["deadline"] = past.isoformat()
+
+    run(celery(wrapper, settings, owner), "roll_back_expired")
+
+    assert wrapper.operations[expired]["state"] == "rolled_back"
+    assert wrapper.operations[alive["operation_id"]]["state"] == "created"
+    assert set(wrapper.reservations.values()) == {alive["operation_id"]}
+    assert set(wrapper.locks.values()) == {alive["operation_id"]}
+    assert expired not in wrapper.tokens
+    assert producer.messages == []
+
+
+def test_upload_expired_in_uploading_after_a_completed_transfer_gets_a_rollback_job(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    # Шаг результата записан, а перевод не состоялся: файл лежит во временном хранилище.
+    operation = upload_in(wrapper, "uploading")
+    operation["deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+    run(celery(wrapper, settings, owner), "roll_back_expired")
+
+    assert operation["state"] == "rolling_back"
+    assert jobs(producer, settings) == [
+        {"format_version": 1, "operation_id": operation["id"], "state": "rolling_back"}
+    ]
+
+
+def test_owner_action_is_taken_by_the_periodic_task_when_the_result_did_not_arrive(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    late = upload_in(wrapper, "processed", in_state_for=settings.owner_action_delay + 1)
+    recent = upload_in(wrapper, "steps_rolled_back", in_state_for=1)
+    picked_up = OPERATIONS_PICKED_UP.labels("processed")._value.get()
+
+    run(celery(wrapper, settings, owner), "act_for_lost_results")
+
+    assert late["state"] == "completed"
+    assert [topic for topic, _, _ in producer.messages] == [
+        settings.events_topic,
+        settings.jobs_topic,
+    ]
+    assert recent["state"] == "steps_rolled_back"
+    assert OPERATIONS_PICKED_UP.labels("processed")._value.get() == picked_up + 1
+
+
+def test_result_handler_and_periodic_task_at_the_same_time_act_once(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    operation = upload_in(wrapper, "processed", in_state_for=settings.owner_action_delay + 1)
+    app = celery(wrapper, settings, owner)
+    results = result_consumer(wrapper, producer, settings)
+    # Задача прочитала операцию, и тут же пришел результат.
+    stale_copy = wrapper_client(wrapper).get_operation(operation["id"])
+
+    assert results.handle(result(operation)) is True
+    owner.act(stale_copy)
+    run(app, "act_for_lost_results")
+
+    assert operation["state"] == "completed"
+    # Опоздавший успевает повторить событие, это допустимо; переход и задание — одни.
+    assert len(jobs(producer, settings)) == 1
+
+
+def test_job_without_a_result_is_resent_with_a_growing_interval_up_to_the_maximum(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    operation = upload_in(wrapper, "processing", in_state_for=settings.job_result_timeout + 1)
+    fresh = upload_in(wrapper, "processing", in_state_for=1)
+    app = celery(wrapper, settings, owner)
+    resent = JOBS_RESENT.labels("processing")._value.get()
+
+    delays = []
+    for _ in range(7):
+        run(app, "resend_jobs")
+        next_attempt = datetime.fromisoformat(operation["next_attempt_at"])
+        delays.append(round((next_attempt - datetime.now(UTC)).total_seconds() / 10) * 10)
+        # Время следующей попытки наступило.
+        operation["next_attempt_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+    assert delays == [30, 60, 120, 240, 480, 600, 600]
+    assert operation["resends"] == 7
+    assert jobs(producer, settings) == 7 * [
+        {"format_version": 1, "operation_id": operation["id"], "state": "processing"}
+    ]
+    assert fresh["resends"] == 0
+    assert JOBS_RESENT.labels("processing")._value.get() == resent + 7
+    assert JOBS_STUCK._value.get() == 1
+
+
+def test_rollback_attempts_stopped_by_unavailable_storage_are_not_counted(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    # Сервис обработки прекращает такую попытку без результата: повторяет ее только задача.
+    operation = upload_in(wrapper, "rolling_back", in_state_for=settings.job_result_timeout + 1)
+    app = celery(wrapper, settings, owner)
+
+    for _ in range(settings.max_rollback_attempts + 1):
+        run(app, "resend_jobs")
+        operation["next_attempt_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+    assert operation["state"] == "rolling_back"
+    assert operation["attempts"] == 0
+    assert len(jobs(producer, settings)) == settings.max_rollback_attempts + 1
+
+
+def test_rollback_without_worker_steps_left_by_a_crash_is_finished_without_a_job(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    operation = upload_in(wrapper, "rolling_back", in_state_for=settings.job_result_timeout + 1)
+    wrapper.steps[operation["id"]][0]["data"]["result"] = "aborted"
+
+    run(celery(wrapper, settings, owner), "resend_jobs")
+
+    assert operation["state"] == "rolled_back"
+    assert wrapper.reservations == {} and wrapper.locks == {}
+    assert producer.messages == []
+
+
+def test_job_not_accepted_by_kafka_is_sent_by_the_resend_task(
+    client: TestClient,
+    wrapper: FakeWrapper,
+    producer: RecordingProducer,
+    settings: Settings,
+    owner: OwnerActions,
+):
+    response = client.post("/uploads", json=upload_body(client))
+    operation_id, token = response.json()["operation_id"], response.json()["upload_token"]
+    client.put("/ext-authz/transfers/upload", headers={"X-Transfer-Token": token})
+    producer.down = True
+    client.post(
+        f"/transfers/{operation_id}/result", json={"action": "upload", "result": "completed"}
+    )
+    producer.down = False
+    operation = wrapper.operations[operation_id]
+    assert operation["state"] == "processing" and producer.messages == []
+    changed = datetime.now(UTC) - timedelta(seconds=settings.job_result_timeout + 1)
+    operation["state_changed_at"] = changed.isoformat()
+
+    run(celery(wrapper, settings, owner), "resend_jobs")
+
+    assert jobs(producer, settings) == [
+        {"format_version": 1, "operation_id": operation_id, "state": "processing"}
+    ]
+
+
+def test_trash_cleaning_is_repeated_until_confirmed(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    operation = upload_in(wrapper, "completed", in_state_for=settings.job_result_timeout + 1)
+    cleaned = upload_in(wrapper, "completed", in_state_for=settings.job_result_timeout + 1)
+    cleaned["trash_cleaned"] = True
+    app = celery(wrapper, settings, owner)
+    cleaning = {"format_version": 1, "operation_id": operation["id"], "state": "completed"}
+
+    run(app, "resend_jobs")
+    assert TRASH_UNCLEANED._value.get() == 1
+    operation["next_attempt_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    run(app, "resend_jobs")
+    assert jobs(producer, settings) == [cleaning, cleaning]
+
+    assert result_consumer(wrapper, producer, settings).handle(result(operation)) is True
+    operation["next_attempt_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    run(app, "resend_jobs")
+
+    assert jobs(producer, settings) == [cleaning, cleaning]
+    assert TRASH_UNCLEANED._value.get() == 0
+
+
+def test_failure_on_one_operation_does_not_stop_the_others(
+    wrapper: FakeWrapper,
+    settings: Settings,
+    owner: OwnerActions,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    broken = upload_in(wrapper, "processed", in_state_for=settings.owner_action_delay + 2)
+    healthy = upload_in(wrapper, "processed", in_state_for=settings.owner_action_delay + 1)
+    act = owner.act
+
+    def act_or_fail(operation):
+        if str(operation.id) == broken["id"]:
+            raise RuntimeError("broken operation")
+        act(operation)
+
+    monkeypatch.setattr(owner, "act", act_or_fail)
+
+    run(celery(wrapper, settings, owner), "act_for_lost_results")
+
+    assert broken["state"] == "processed"
+    assert healthy["state"] == "completed"

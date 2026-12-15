@@ -1,7 +1,7 @@
 import time
 
 from fastapi import Response
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 REQUEST_DURATION = Histogram(
@@ -12,6 +12,27 @@ REQUEST_DURATION = Histogram(
 TOKENS_BAD_SIGNATURE = Counter(
     "one_time_tokens_bad_signature",
     "One-time tokens rejected by signature, without a request to the knowledge base.",
+)
+# Метрики периодических задач живут в процессе воркера Celery и отдаются его сервером метрик.
+# shortcut: значения Gauge задает воркер, выполнивший последнюю задачу; при нескольких воркерах
+# у остальных они устаревают, поэтому в запросах брать max. Пересмотреть на шаге 7.3.
+OPERATIONS_PICKED_UP = Counter(
+    "operations_picked_up",
+    "Operations the periodic task acted on because no result came from Kafka.",
+    ["state"],
+)
+JOBS_RESENT = Counter("jobs_resent", "Jobs sent to the processing service again.", ["state"])
+JOBS_STUCK = Gauge(
+    "jobs_stuck", "Operations in processing or rolling_back without a result longer than expected."
+)
+OPERATIONS_ROLLING_BACK = Gauge("operations_rolling_back", "Operations in rolling_back.")
+OPERATIONS_STUCK_IN_ROLLBACK = Counter(
+    "operations_stuck_in_rollback",
+    "Operations moved to needs_intervention after the last allowed failed rollback attempt.",
+)
+TRASH_UNCLEANED = Gauge(
+    "trash_uncleaned",
+    "Completed operations whose trash cleaning is not confirmed for longer than expected.",
 )
 
 

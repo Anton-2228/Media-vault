@@ -2,19 +2,24 @@
 
 Состояния «обработана», «ошибка обработки» и «шаги откачены» принадлежат сервису доступа (раздел
 «ОПЕРАЦИИ» спецификации, состояния 5, 6 и 8). Действие принимает операцию, прочитанную из базы
-знаний, а не сообщение кафки: то же действие выполнит периодическая задача, если результат не
-дошел (подшаг 2.4в). Каждый переход — compare-and-set, поэтому из двух одновременных вызовов
-переводит операцию только один.
+знаний, а не сообщение кафки: то же действие выполняет периодическая задача, если результат не
+дошел. Каждый переход — compare-and-set, поэтому из двух одновременных вызовов переводит
+операцию только один.
 """
 
 import json
 import logging
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 
 from access.kafka import KafkaSendError, Producer
+from access.metrics import JOBS_RESENT, OPERATIONS_STUCK_IN_ROLLBACK
+from access.settings import Settings
 from access.wrapper_client import (
     Operation,
     OperationState,
     OperationType,
+    Step,
     WrapperClient,
     WrapperRefusedError,
 )
@@ -24,24 +29,66 @@ logger = logging.getLogger(__name__)
 JOB_FORMAT_VERSION = 1
 EVENT_FORMAT_VERSION = 1
 
+# Значение `type` в данных шага, которым сервис доступа записывает результат передачи.
+TRANSFER_STEP = "transfer_result"
+
+
+class TransferResult(StrEnum):
+    COMPLETED = "completed"
+    ABORTED = "aborted"
+
+
 # Тип изменения в событии по типу операции: те же значения, что `change_type` в истории json.
 _CHANGE_TYPES = {OperationType.UPLOAD: "added"}
 
 
+def _undone_by_worker(step: Step) -> bool:
+    """Шаг, который отменяет сервис обработки. Оборванная передача следов в хранилище не
+    оставляет: обертка пишет файл атомарно."""
+    data = step.data
+    return not (data.get("type") == TRANSFER_STEP and data.get("result") == TransferResult.ABORTED)
+
+
 class OwnerActions:
     def __init__(
-        self, wrapper: WrapperClient, producer: Producer, *, jobs_topic: str, events_topic: str
+        self,
+        wrapper: WrapperClient,
+        producer: Producer,
+        *,
+        jobs_topic: str,
+        events_topic: str,
+        resend_delay: timedelta,
+        resend_max_delay: timedelta,
+        max_rollback_attempts: int,
     ) -> None:
         self._wrapper = wrapper
         self._producer = producer
         self._jobs_topic = jobs_topic
         self._events_topic = events_topic
+        self._resend_delay = resend_delay
+        self._resend_max_delay = resend_max_delay
+        self._max_rollback_attempts = max_rollback_attempts
+
+    @classmethod
+    def from_settings(
+        cls, wrapper: WrapperClient, producer: Producer, settings: Settings
+    ) -> OwnerActions:
+        return cls(
+            wrapper,
+            producer,
+            jobs_topic=settings.jobs_topic,
+            events_topic=settings.events_topic,
+            resend_delay=timedelta(seconds=settings.resend_delay),
+            resend_max_delay=timedelta(seconds=settings.resend_max_delay),
+            max_rollback_attempts=settings.max_rollback_attempts,
+        )
 
     def act(self, operation: Operation) -> None:
-        """Действие владельца для операции в `processed`, `processing_failed` или
-        `steps_rolled_back`. Отказ примитива значит, что операцию уже перевел кто-то другой, и
-        действие прекращается. `KafkaSendError` и `WrapperUnavailableError` выходят наружу:
-        действие не доведено, его повторяют."""
+        """Действие по результату задания в состоянии операции. Периодическая задача вызывает
+        его для `processed`, `processing_failed` и `steps_rolled_back`; результаты
+        `rolling_back` и `completed` действуют только по сообщению. Отказ примитива значит, что
+        операцию уже перевел кто-то другой, и действие прекращается. `KafkaSendError` и
+        `WrapperUnavailableError` выходят наружу: действие не доведено, его повторяют."""
         context = {"operation_id": operation.id, "client_id": operation.client_id}
         try:
             match operation.state:
@@ -50,8 +97,12 @@ class OwnerActions:
                 case OperationState.PROCESSING_FAILED:
                     self.roll_back(operation)
                 case OperationState.STEPS_ROLLED_BACK:
-                    operation = self._wrapper.roll_back(operation)
-                    logger.info("operation rolled back, names and locks released", extra=context)
+                    self._release(operation)
+                case OperationState.ROLLING_BACK:
+                    self._count_failed_rollback(operation)
+                case OperationState.COMPLETED:
+                    self._wrapper.set_service_fields(operation, trash_cleaned=True)
+                    logger.info("trash cleaning confirmed", extra=context)
                 case _:
                     raise ValueError(f"no owner action in state {operation.state}")
         except WrapperRefusedError as refusal:
@@ -60,13 +111,58 @@ class OwnerActions:
             )
 
     def roll_back(self, operation: Operation) -> None:
-        """Решение об откате: перевод в `rolling_back` и задание на откат."""
+        """Решение об откате, единое для всех причин: перевод в `rolling_back` и отмена шагов."""
         operation = self._wrapper.transition(operation, OperationState.ROLLING_BACK)
         logger.warning(
             "operation is rolled back",
             extra={"operation_id": operation.id, "client_id": operation.client_id},
         )
-        self.send_job(operation)
+        if self._has_worker_steps(operation):
+            self.send_job(operation)
+        else:
+            # Отменять сервису обработки нечего: владелец `rolling_back` — сервис доступа.
+            self._release(operation)
+
+    def resend_job(self, operation: Operation) -> None:
+        """Повтор задания, результата которого нет дольше ожидаемого, или отката после ошибки
+        шага. Интервал до следующей попытки удваивается с каждым повтором."""
+        if operation.state == OperationState.ROLLING_BACK and not self._has_worker_steps(operation):
+            # Сервис упал между решением об откате без шагов воркера и его завершением.
+            self._release(operation)
+            return
+        operation = self._wrapper.set_service_fields(
+            operation,
+            resends=operation.resends + 1,
+            next_attempt_at=self._next_attempt(operation.resends),
+        )
+        if self.send_job(operation):
+            JOBS_RESENT.labels(operation.state).inc()
+            logger.error(
+                "job resent, no result for longer than expected",
+                extra={
+                    "operation_id": operation.id,
+                    "client_id": operation.client_id,
+                    "state": operation.state,
+                    "resends": operation.resends,
+                },
+            )
+
+    def send_job(self, operation: Operation) -> bool:
+        """Задание сервису обработки файлов по состоянию операции: обработка, откат или очистка
+        корзины. Ответ — принято ли оно кафкой; непринятое повторит задача повторной отправки."""
+        job = {
+            "format_version": JOB_FORMAT_VERSION,
+            "operation_id": str(operation.id),
+            "state": operation.state,
+        }
+        context = {"operation_id": operation.id, "client_id": operation.client_id}
+        try:
+            self._producer.send(self._jobs_topic, operation.id, job)
+        except KafkaSendError as error:
+            logger.error("job not sent to kafka", extra=context | {"error": str(error)})
+            return False
+        logger.info("job sent", extra=context | {"state": operation.state})
+        return True
 
     def _complete(self, operation: Operation) -> None:
         """Строго по порядку: событие с подтверждением кафки, перевод в `completed`, задание на
@@ -89,20 +185,39 @@ class OwnerActions:
         logger.info("operation completed, names and locks released", extra=context)
         self.send_job(operation)
 
-    def send_job(self, operation: Operation) -> None:
-        """Задание сервису обработки файлов по состоянию операции: обработка, откат или очистка
-        корзины. Переход уже сделан, поэтому повтор результата его не отправит."""
-        job = {
-            "format_version": JOB_FORMAT_VERSION,
-            "operation_id": str(operation.id),
-            "state": operation.state,
-        }
+    def _release(self, operation: Operation) -> None:
+        """Примитив 6: резервирования, блокировки и токены сняты, операция в `rolled_back`."""
+        self._wrapper.roll_back(operation)
+        logger.info(
+            "operation rolled back, names and locks released",
+            extra={"operation_id": operation.id, "client_id": operation.client_id},
+        )
+
+    def _count_failed_rollback(self, operation: Operation) -> None:
+        """Попытка отката закончилась ошибкой шага. Пока попытки не исчерпаны, следующую
+        назначает время следующей попытки, иначе операция требует вмешательства. Попытка — одно
+        отправленное задание на откат: первое и по одному на повтор, а переход в `rolling_back`
+        обнуляет повторы. Поэтому попыток в счете не больше, чем повторов плюс одна, и результат
+        сверх этого — повторная доставка уже засчитанного."""
         context = {"operation_id": operation.id, "client_id": operation.client_id}
-        try:
-            self._producer.send(self._jobs_topic, operation.id, job)
-        except KafkaSendError as error:
-            # shortcut: операция остается в своем состоянии без задания, пока повторную
-            # отправку по времени в состоянии не добавит периодическая задача подшага 2.4в.
-            logger.error("job not sent to kafka", extra=context | {"error": str(error)})
+        if operation.attempts > operation.resends:
+            logger.info("failed rollback attempt already counted", extra=context)
             return
-        logger.info("job sent", extra=context | {"state": operation.state})
+        attempts = operation.attempts + 1
+        context["attempts"] = attempts
+        if attempts >= self._max_rollback_attempts:
+            self._wrapper.transition(operation, OperationState.NEEDS_INTERVENTION)
+            OPERATIONS_STUCK_IN_ROLLBACK.inc()
+            logger.error("rollback attempts exhausted, operation needs intervention", extra=context)
+            return
+        self._wrapper.set_service_fields(
+            operation, attempts=attempts, next_attempt_at=self._next_attempt(operation.resends)
+        )
+        logger.warning("rollback attempt failed, will be retried", extra=context)
+
+    def _has_worker_steps(self, operation: Operation) -> bool:
+        return any(_undone_by_worker(step) for step in self._wrapper.list_steps(operation.id))
+
+    def _next_attempt(self, resends: int) -> datetime:
+        delay = min(self._resend_delay * 2**resends, self._resend_max_delay)
+        return datetime.now(UTC) + delay
