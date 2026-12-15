@@ -160,6 +160,16 @@ class FileInfo(BaseModel):
     sha256: str | None
 
 
+class CleanLeftoversRequest(BaseModel):
+    # Секунды без изменений, после которых недописанный файл брошен. Ноль удалил бы идущую запись.
+    partial_older_than: float = Field(gt=0)
+
+
+class LeftoversCleaned(BaseModel):
+    partial_files: int
+    temp_directories: int
+
+
 class IndexEntryRequest(IndexEntryDTO):
     added_at: AwareDatetime
     modified_at: AwareDatetime

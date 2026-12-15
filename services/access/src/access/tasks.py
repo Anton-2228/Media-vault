@@ -84,6 +84,10 @@ def create_celery(settings: Settings) -> Celery:
             "roll-back-expired": {"task": "access.roll_back_expired", "schedule": every},
             "act-for-lost-results": {"task": "access.act_for_lost_results", "schedule": every},
             "resend-jobs": {"task": "access.resend_jobs", "schedule": every},
+            "clean-leftovers": {
+                "task": "access.clean_leftovers",
+                "schedule": settings.leftovers_cleanup_interval,
+            },
         },
     )
     return app
@@ -141,3 +145,11 @@ def register_tasks(
         TRASH_UNCLEANED.set(uncleaned.total)
         _each(uncleaned, owner.resend_job)
         OPERATIONS_ROLLING_BACK.set(wrapper.select([OperationState.ROLLING_BACK], limit=1).total)
+
+    @app.task(name="access.clean_leftovers", shared=False)
+    def clean_leftovers() -> None:
+        """Остатки прерванных передач (раздел «ОПЕРАЦИИ», результат передачи): недописанные
+        файлы старше максимальной длительности передачи и временные файлы операций в конечном
+        состоянии. Повтор ничего не ломает."""
+        cleaned = wrapper.clean_leftovers(settings.max_transfer_duration)
+        logger.info("leftovers of interrupted transfers deleted", extra=cleaned.model_dump())

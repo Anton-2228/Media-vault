@@ -5,6 +5,8 @@
 """
 
 import hashlib
+import os
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -141,6 +143,19 @@ async def test_directory_is_deleted_with_its_contents_and_twice_is_not_an_error(
     assert await storage.size(f"{trash}/metadata/a/photo.jpg.json") is None
 
 
+async def test_directory_lists_its_entries_and_a_missing_one_is_empty(storage: Storage):
+    await storage.write("temp/a/photo.jpg", stream(b"photo"))
+    await storage.write("temp/b/photo.jpg", stream(b"photo"))
+    await storage.write("temp/top.jpg", stream(b"photo"))
+
+    assert sorted(await storage.list_directory("temp")) == ["a", "b", "top.jpg"]
+    assert await storage.list_directory("trash") == []
+
+
+async def test_without_partial_files_nothing_is_deleted(storage: Storage):
+    assert await storage.delete_partial_files(60) == 0
+
+
 @pytest.mark.parametrize(
     "call",
     [
@@ -150,8 +165,19 @@ async def test_directory_is_deleted_with_its_contents_and_twice_is_not_an_error(
         lambda storage: storage.move(FILE, JSON),
         lambda storage: storage.delete_file(FILE),
         lambda storage: storage.delete_directory("trash/x"),
+        lambda storage: storage.list_directory("temp"),
+        lambda storage: storage.delete_partial_files(60),
     ],
-    ids=["size", "read", "write", "move", "delete_file", "delete_directory"],
+    ids=[
+        "size",
+        "read",
+        "write",
+        "move",
+        "delete_file",
+        "delete_directory",
+        "list_directory",
+        "delete_partial_files",
+    ],
 )
 async def test_unavailable_storage_is_not_a_refusal(unavailable_storage: Storage, call):
     with pytest.raises(StorageUnavailableError):
@@ -163,3 +189,18 @@ async def test_local_disk_leaves_no_partial_file_after_an_interrupted_write(tmp_
         await LocalDiskStorage(tmp_path).write(JSON, broken_stream())
 
     assert list((tmp_path / PARTIAL_DIRECTORY).iterdir()) == []
+
+
+async def test_local_disk_deletes_only_partial_files_older_than_the_age(tmp_path: Path):
+    partial = tmp_path / PARTIAL_DIRECTORY
+    partial.mkdir()
+    old, young = partial / "old", partial / "young"
+    old.write_bytes(b"abandoned")
+    young.write_bytes(b"being written")
+    hour_ago = time.time() - 3600
+    os.utime(old, (hour_ago, hour_ago))
+    storage = LocalDiskStorage(tmp_path)
+
+    assert await storage.delete_partial_files(60) == 1
+    assert await storage.delete_partial_files(60) == 0
+    assert list(partial.iterdir()) == [young]

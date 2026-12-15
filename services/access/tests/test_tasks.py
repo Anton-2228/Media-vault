@@ -1,3 +1,5 @@
+import json
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -44,7 +46,11 @@ def test_tasks_go_to_the_own_queue_and_are_acknowledged_after_execution(
     wrapper: FakeWrapper, settings: Settings, owner: OwnerActions
 ):
     settings = settings.model_copy(
-        update={"expired_ids_cleanup_interval": 15, "operations_check_interval": 5}
+        update={
+            "expired_ids_cleanup_interval": 15,
+            "operations_check_interval": 5,
+            "leftovers_cleanup_interval": 600,
+        }
     )
     app = celery(wrapper, settings, owner)
 
@@ -57,6 +63,7 @@ def test_tasks_go_to_the_own_queue_and_are_acknowledged_after_execution(
         "access.roll_back_expired": 5,
         "access.act_for_lost_results": 5,
         "access.resend_jobs": 5,
+        "access.clean_leftovers": 600,
     }
 
 
@@ -78,6 +85,24 @@ def test_expired_ids_are_deleted_and_a_repeat_changes_nothing(
 
     assert set(wrapper.issued) == {alive}
     assert wrapper.calls("POST", "/issued-ids/delete-expired") == 2
+
+
+def test_leftovers_are_cleaned_with_the_max_transfer_duration_as_the_age(
+    wrapper: FakeWrapper,
+    settings: Settings,
+    owner: OwnerActions,
+    caplog: pytest.LogCaptureFixture,
+):
+    app = celery(wrapper, settings, owner)
+
+    with caplog.at_level(logging.INFO, logger="access.tasks"):
+        run(app, "clean_leftovers")
+
+    [request] = wrapper.requests
+    assert (request.method, request.url.path) == ("POST", "/storage/clean-leftovers")
+    assert json.loads(request.content) == {"partial_older_than": settings.max_transfer_duration}
+    [record] = [r for r in caplog.records if r.name == "access.tasks"]
+    assert (record.levelno, record.partial_files, record.temp_directories) == (logging.INFO, 1, 2)
 
 
 def test_upload_expired_in_created_ends_rolled_back_with_name_lock_and_token_released(

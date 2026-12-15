@@ -1,4 +1,5 @@
-"""Файловые действия шагов (примитив 8), очистка корзины и чтения хранилища.
+"""Файловые действия шагов (примитив 8), очистка корзины, уборка остатков прерванных передач
+(примитив 11) и чтения хранилища.
 
 Обертка только выполняет действие и отвечает, удалось ли оно. Идемпотентность шага (не
 выполнено ли действие уже) проверяет сервис обработки файлов чтениями хранилища.
@@ -14,20 +15,27 @@ from fastapi.responses import StreamingResponse
 
 from wrapper.api.dependencies import DatabaseDependency, StorageDependency
 from wrapper.api.schemas import (
+    CleanLeftoversRequest,
     DeleteRequest,
     FileActionRequest,
     FileInfo,
     FileInfoRequest,
+    LeftoversCleaned,
     MoveRequest,
     PathRequest,
     WriteJsonRequest,
 )
 from wrapper.database.dto import OperationState
+from wrapper.database.errors import OperationNotFoundError
 from wrapper.database.interface import Database
-from wrapper.storage.interface import TRASH
+from wrapper.storage.interface import TEMP, TRASH
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+# Временные файлы операций в этих состояниях уже никому не нужны. Операцию в «требует
+# вмешательства» разбирает человек, ее файлы остаются.
+_FINISHED = frozenset({OperationState.COMPLETED, OperationState.ROLLED_BACK})
 
 
 async def _check(database: Database, operation_id: UUID, body: FileActionRequest) -> None:
@@ -108,6 +116,53 @@ async def clean_trash(
     )
     await storage.delete_directory(f"{TRASH}/{operation_id}")
     logger.info("operation trash cleaned", extra={"operation_id": operation_id})
+
+
+@router.post("/storage/clean-leftovers")
+async def clean_leftovers(
+    body: CleanLeftoversRequest, database: DatabaseDependency, storage: StorageDependency
+) -> LeftoversCleaned:
+    """Примитив 11: остатки прерванных передач.
+
+    Удалить то, чего уже нет, не ошибка, поэтому повтор ничего не ломает. Состояние читается
+    без блокировок: из конечного состояния операция уже никуда не уйдет.
+    """
+    partial_files = await storage.delete_partial_files(body.partial_older_than)
+    temp_directories = 0
+    for name in await storage.list_directory(TEMP):
+        operation_id = _canonical_uuid(name)
+        if operation_id is None:
+            continue
+        try:
+            operation = await database.get_operation(operation_id)
+        except OperationNotFoundError:
+            # Директорию без операции не трогаем: ее происхождение неизвестно.
+            continue
+        if operation.state in _FINISHED:
+            await storage.delete_directory(f"{TEMP}/{name}")
+            temp_directories += 1
+            logger.info(
+                "leftover temporary files deleted",
+                extra={
+                    "operation_id": operation.id,
+                    "client_id": operation.client_id,
+                    "state": operation.state,
+                },
+            )
+    logger.info(
+        "leftovers of interrupted transfers cleaned",
+        extra={"partial_files": partial_files, "temp_directories": temp_directories},
+    )
+    return LeftoversCleaned(partial_files=partial_files, temp_directories=temp_directories)
+
+
+def _canonical_uuid(name: str) -> UUID | None:
+    """Id операции, если имя — UUID в каноническом виде, как его пишет прием файла."""
+    try:
+        operation_id = UUID(name)
+    except ValueError:
+        return None
+    return operation_id if str(operation_id) == name else None
 
 
 @router.post("/storage/file-info")

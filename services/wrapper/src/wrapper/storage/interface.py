@@ -65,3 +65,15 @@ class Storage(ABC):
     @abstractmethod
     async def delete_directory(self, path: str) -> None:
         """Удалить директорию со всем содержимым. Удалить то, чего уже нет, не ошибка."""
+
+    @abstractmethod
+    async def list_directory(self, path: str) -> list[str]:
+        """Имена файлов и директорий, лежащих прямо в директории. Если ее нет — пустой список."""
+
+    @abstractmethod
+    async def delete_partial_files(self, older_than: float) -> int:
+        """Удалить недописанные файлы, которые не менялись дольше `older_than` секунд.
+
+        Их оставляет запись, прерванная падением процесса; идущая запись свой файл обновляет.
+        Где они лежат, знает только реализация. Ответ — сколько удалено.
+        """

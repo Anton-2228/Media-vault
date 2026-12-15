@@ -1,10 +1,12 @@
 import hashlib
 import json
+import os
+import time
 import uuid
 from pathlib import Path
 
 import pytest
-from conftest import RecordingReporter, walk
+from conftest import RecordingReporter, issue, new_operation, walk
 from fastapi.testclient import TestClient
 
 from wrapper.database.postgres import PostgresDatabase
@@ -198,7 +200,57 @@ def test_unavailable_file_storage_gives_storage_unavailable(
         responses = [
             action(client, operation, "write-json", path=paths(operation)["json"], content={}),
             client.post("/storage/file-info", json={"path": paths(operation)["file"]}),
+            client.post("/storage/clean-leftovers", json={"partial_older_than": 60}),
         ]
 
     for response in responses:
         assert (response.status_code, response.json()) == (503, {"code": "storage_unavailable"})
+
+
+def upload_in(client: TestClient, *states: str) -> dict:
+    body = new_operation(type="upload")
+    assert issue(client, body).status_code == 201
+    return walk(client, client.post("/operations", json=body).json(), *states)
+
+
+def test_leftovers_of_finished_operations_and_old_partial_files_are_cleaned(
+    client: TestClient, database_url: str, tmp_path: Path
+):
+    finished = [
+        upload_in(client, "rolling_back", "rolled_back")["id"],
+        upload_in(client, "uploading", "processing", "processed", "completed")["id"],
+    ]
+    unfinished = [
+        upload_in(client, "uploading")["id"],
+        upload_in(client, "uploading", "processing")["id"],
+        upload_in(client, "rolling_back")["id"],
+        upload_in(client, "rolling_back", "needs_intervention")["id"],
+    ]
+    # Директория без операции, не id и id не в каноническом виде остаются.
+    unknown = [str(uuid.uuid4()), "not-an-operation", finished[0].upper()]
+    for name in finished + unfinished + unknown:
+        put(tmp_path, f"temp/{name}/photo.jpg", b"photo")
+    put(tmp_path, ".partial/old", b"abandoned")
+    put(tmp_path, ".partial/young", b"being written")
+    hour_ago = time.time() - 3600
+    os.utime(tmp_path / ".partial/old", (hour_ago, hour_ago))
+    app = create_app(
+        PostgresDatabase(database_url), LocalDiskStorage(tmp_path), RecordingReporter()
+    )
+
+    with TestClient(app) as isolated:
+        clean = [
+            isolated.post("/storage/clean-leftovers", json={"partial_older_than": 60})
+            for _ in range(2)
+        ]
+        no_age = isolated.post("/storage/clean-leftovers", json={"partial_older_than": 0})
+
+    assert [response.json() for response in clean] == [
+        {"partial_files": 1, "temp_directories": 2},
+        {"partial_files": 0, "temp_directories": 0},
+    ]
+    assert no_age.status_code == 422
+    assert sorted(path.name for path in (tmp_path / "temp").iterdir()) == sorted(
+        unfinished + unknown
+    )
+    assert [path.name for path in (tmp_path / ".partial").iterdir()] == ["young"]

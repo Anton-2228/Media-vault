@@ -59,6 +59,13 @@ class Batch(BaseModel):
     operations: list[Operation]
 
 
+class Leftovers(BaseModel):
+    """Сколько остатков прерванных передач удалила уборка."""
+
+    partial_files: int
+    temp_directories: int
+
+
 class Step(BaseModel):
     id: UUID
     number: int
@@ -185,6 +192,11 @@ class WrapperClient(ABC):
     @abstractmethod
     def read(self, path: str) -> bytes:
         """Содержимое файла хранилища целиком."""
+
+    @abstractmethod
+    def clean_leftovers(self, partial_older_than: float) -> Leftovers:
+        """Примитив 11: удалить недописанные файлы, не менявшиеся дольше `partial_older_than`
+        секунд, и временные файлы операций в `completed` и `rolled_back`."""
 
     @abstractmethod
     def close(self) -> None:
@@ -357,6 +369,11 @@ class HttpWrapperClient(WrapperClient):
 
     def read(self, path: str) -> bytes:
         return self._request("POST", "/storage/read", {"path": path}).content
+
+    def clean_leftovers(self, partial_older_than: float) -> Leftovers:
+        body = {"partial_older_than": partial_older_than}
+        response = self._request("POST", "/storage/clean-leftovers", body)
+        return Leftovers.model_validate(response.json())
 
     def close(self) -> None:
         self._client.close()

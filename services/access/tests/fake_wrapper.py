@@ -66,6 +66,11 @@ class FakeWrapper:
                 operation_id in self.operations
             ):
                 return self._finish(operation_id, action, body)
+            case "POST", ["storage", "clean-leftovers"]:
+                # Сколько удалено, заглушке все равно: хранилища у нее нет. Лишнее поле —
+                # проверка, что клиент игнорирует незнакомые поля.
+                cleaned = {"partial_files": 1, "temp_directories": 2, "other": 3}
+                return httpx.Response(200, json=cleaned)
             case "POST", ["storage", "read"]:
                 if body["path"] not in self.files:
                     return httpx.Response(

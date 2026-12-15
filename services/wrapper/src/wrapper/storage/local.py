@@ -4,6 +4,7 @@ import errno
 import os
 import shutil
 import stat
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from pathlib import Path
 from typing import IO, Any
@@ -76,6 +77,33 @@ class LocalDiskStorage(Storage):
                 shutil.rmtree(self._root / path)
 
         await self._run(delete_directory)
+
+    async def list_directory(self, path: str) -> list[str]:
+        def list_directory() -> list[str]:
+            try:
+                return [entry.name for entry in (self._root / path).iterdir()]
+            except FileNotFoundError:
+                return []
+
+        return await self._run(list_directory)
+
+    async def delete_partial_files(self, older_than: float) -> int:
+        def delete_partial_files() -> int:
+            directory = self._root / PARTIAL_DIRECTORY
+            if not directory.is_dir():
+                return 0
+            # Время изменения ставят часы этой же машины, поэтому сравнивается с ними.
+            cutoff = time.time() - older_than
+            deleted = 0
+            for partial in directory.iterdir():
+                # Файл, который запись только что переименовала в конечный путь, уже не здесь.
+                with contextlib.suppress(FileNotFoundError):
+                    if partial.stat().st_mtime < cutoff:
+                        partial.unlink()
+                        deleted += 1
+            return deleted
+
+        return await self._run(delete_partial_files)
 
     async def _run[T](self, function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Выполнить блокирующий вызов в потоке и перевести ошибки ОС в ответы модуля."""
