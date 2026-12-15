@@ -1,0 +1,201 @@
+"""Общее для сквозных тестов: клиент вместо gateway, чтения обертки и топика событий.
+
+Система поднята корневым compose. Тесты работают с ней только через сетевые интерфейсы:
+сервис доступа, обертку и кафку. Адреса — из переменных окружения, см. `README.md`.
+"""
+
+import json
+import os
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
+
+import httpx2 as httpx
+import pytest
+from confluent_kafka import Consumer, KafkaException, TopicPartition
+
+ACCESS_URL = os.environ.get("E2E_ACCESS_URL", "http://127.0.0.1:8002")
+WRAPPER_URL = os.environ.get("E2E_WRAPPER_URL", "http://127.0.0.1:8001")
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("E2E_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092")
+EVENTS_TOPIC = os.environ.get("E2E_EVENTS_TOPIC", "file-events")
+# Сколько ждать, пока операция дойдет до конечного состояния, секунды.
+TIMEOUT = float(os.environ.get("E2E_TIMEOUT", "60"))
+
+FINAL_STATES = {"completed", "rolled_back", "failed", "needs_intervention"}
+# Заголовки из ответа проверки токена, которые gateway ставит в запрос к обертке.
+TRANSFER_HEADERS = (
+    "X-Operation-Id",
+    "X-Transfer-Action",
+    "X-Transfer-Path",
+    "X-Transfer-Size",
+    "X-Transfer-Sha256",
+)
+
+
+class Gateway:
+    """Клиент вместо gateway до шага 7.1 (раздел «Тесты» в `ROADMAP.md`).
+
+    Сам ставит заголовки сервиса-пользователя, которые gateway ставит по ответу сервиса
+    авторизации. Загрузку ведет так же, как gateway: проверка одноразового токена в сервисе
+    доступа, затем тело файла в обертку с заголовками из ответа проверки.
+    """
+
+    def __init__(self, access: httpx.Client, wrapper: httpx.Client, client_name: str) -> None:
+        self._access = access
+        self._wrapper = wrapper
+        self.client_id = str(uuid4())
+        self.client_name = client_name
+        self._headers = {"X-Client-Id": self.client_id, "X-Client-Name": quote(client_name)}
+
+    def get(self, path: str) -> httpx.Response:
+        return self._access.get(path, headers=self._headers)
+
+    def post(self, path: str, **kwargs: Any) -> httpx.Response:
+        return self._access.post(path, headers=self._headers, **kwargs)
+
+    def issue_id(self) -> str:
+        response = self.post("/operation-ids")
+        assert response.status_code == 201, response.text
+        return response.json()["operation_id"]
+
+    def upload(self, token: str, content: bytes) -> httpx.Response:
+        """Ответ проверки токена, если она отказала, иначе ответ обертки на прием файла."""
+        # Проверка получает заголовки исходного запроса, в том числе его Content-Length.
+        check = self._access.put(
+            "/ext-authz/transfers/upload", headers={"X-Transfer-Token": token}, content=content
+        )
+        if check.status_code != 200:
+            return check
+        headers = {name: check.headers[name] for name in TRANSFER_HEADERS}
+        return self._wrapper.put("/transfers/upload", headers=headers, content=content)
+
+    def wait_until_final(self, operation_id: str) -> str:
+        """Состояние операции, как только оно конечное, или последнее по истечении срока."""
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            response = self.get(f"/operations/{operation_id}")
+            assert response.status_code == 200, response.text
+            state = response.json()["state"]
+            if state in FINAL_STATES or time.monotonic() > deadline:
+                return state
+            time.sleep(0.2)
+
+
+class Wrapper:
+    """Ответы обертки, которыми тесты проверяют хранилище и базу знаний."""
+
+    def __init__(self, http: httpx.Client) -> None:
+        self._http = http
+
+    def file_info(self, path: str) -> dict[str, Any]:
+        response = self._http.post("/storage/file-info", json={"path": path, "sha256": True})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def read_json(self, path: str) -> dict[str, Any]:
+        response = self._http.post("/storage/read", json={"path": path})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def conflicts(self, file_id: str, source: list[str], name: str) -> dict[str, list]:
+        """Конфликты, с которыми обертка отказала бы операции над этим файлом и именем.
+
+        Читать индекс, резервирования и блокировки напрямую обертка не дает, поэтому вопрос
+        задается пробной операцией чтения: она резервирует имя и блокирует файл. Обертка
+        проверяет это одной транзакцией и при любом конфликте ничего не создает. Без
+        конфликтов пробная операция создана, и примитив 5 сразу снимает ее резервирование
+        и блокировку.
+        """
+        response = self._http.post(
+            "/operations",
+            json={
+                "id": str(uuid4()),
+                "type": "metadata_query",
+                "client_id": str(uuid4()),
+                "client_name": "e2e",
+                "deadline": (datetime.now(UTC) + timedelta(minutes=1)).isoformat(),
+                "reserve_names": [{"source": "/".join(source), "name": name}],
+                "lock_existing_files": [file_id],
+            },
+        )
+        if response.status_code == 201:
+            probe = response.json()
+            completed = self._http.post(
+                f"/operations/{probe['id']}/complete",
+                json={"expected_state": "created", "expected_version": probe["version"]},
+            )
+            assert completed.status_code == 200, completed.text
+            return {"names_taken": [], "files_locked": [], "files_not_found": []}
+        assert response.status_code == 409, response.text
+        return response.json()["conflicts"]
+
+
+class Events:
+    """Топик событий об изменениях, контракт — `README.md` сервиса доступа."""
+
+    def of_operation(self, operation_id: str) -> list[dict[str, Any]]:
+        """Все события операции, которые лежат в топике сейчас.
+
+        Событие публикуется до перевода в «завершена», поэтому после завершения оно уже в
+        топике. Топик читается с начала до текущего конца каждой партиции.
+        """
+        consumer = Consumer(
+            {
+                "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
+                "group.id": "e2e",
+                "enable.auto.commit": False,
+            }
+        )
+        try:
+            ends: dict[int, int] = {}
+            starts = []
+            topic = consumer.list_topics(EVENTS_TOPIC, timeout=10).topics[EVENTS_TOPIC]
+            for partition in topic.partitions:
+                low, high = consumer.get_watermark_offsets(
+                    TopicPartition(EVENTS_TOPIC, partition), timeout=10
+                )
+                if high > low:
+                    ends[partition] = high
+                    starts.append(TopicPartition(EVENTS_TOPIC, partition, low))
+            consumer.assign(starts)
+            events = []
+            pending = set(ends)
+            while pending:
+                message = consumer.poll(10)
+                assert message is not None, "топик событий не дочитан до конца"
+                if message.error():
+                    raise KafkaException(message.error())
+                end = ends[message.partition()]
+                if message.offset() < end and message.key() == operation_id.encode():
+                    events.append(json.loads(message.value()))
+                if message.offset() + 1 >= end:
+                    pending.discard(message.partition())
+            return events
+        finally:
+            consumer.close()
+
+
+@pytest.fixture
+def wrapper_http() -> Iterator[httpx.Client]:
+    with httpx.Client(base_url=WRAPPER_URL, timeout=30) as client:
+        yield client
+
+
+@pytest.fixture
+def gateway(wrapper_http: httpx.Client) -> Iterator[Gateway]:
+    """Новый сервис-пользователь на каждый тест: чужие операции ему не видны."""
+    with httpx.Client(base_url=ACCESS_URL, timeout=30) as access:
+        yield Gateway(access, wrapper_http, "Сквозной тест")
+
+
+@pytest.fixture
+def wrapper(wrapper_http: httpx.Client) -> Wrapper:
+    return Wrapper(wrapper_http)
+
+
+@pytest.fixture
+def events() -> Events:
+    return Events()
