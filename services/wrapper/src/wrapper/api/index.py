@@ -1,4 +1,4 @@
-"""Индексные записи (примитив 7): изменение индекса и запись шага одной транзакцией."""
+"""Индексные записи: изменение индекса и запись шага одной транзакцией (примитив 7), поиск."""
 
 import logging
 from uuid import UUID
@@ -7,7 +7,7 @@ from fastapi import APIRouter, Response, status
 
 from wrapper.api.dependencies import DatabaseDependency
 from wrapper.api.schemas import DeleteIndexEntryRequest, UpsertIndexEntryRequest
-from wrapper.database.dto import HistoryEntryDTO, StepDTO
+from wrapper.database.dto import HistoryEntryDTO, IndexPage, IndexSearch, StepDTO
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -70,3 +70,8 @@ async def delete_index_entry(
             },
         )
     return step
+
+
+@router.post("/index/search")
+async def search_index(body: IndexSearch, database: DatabaseDependency) -> IndexPage:
+    return await database.search_index(body)

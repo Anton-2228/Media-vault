@@ -111,7 +111,11 @@ class IndexEntryModel(Base):
     """Индексная запись: часть метаинформации из json, нужная фильтрам и поиску по id."""
 
     __tablename__ = "metadata_index"
-    __table_args__ = (UniqueConstraint("source", "name"),)
+    # Поиск отдает записи страницами в порядке даты добавления, затем id файла.
+    __table_args__ = (
+        UniqueConstraint("source", "name"),
+        Index("ix_metadata_index_added_at_file_id", "added_at", "file_id"),
+    )
 
     file_id: Mapped[UUID] = mapped_column(primary_key=True)
     source: Mapped[str] = mapped_column(Text)

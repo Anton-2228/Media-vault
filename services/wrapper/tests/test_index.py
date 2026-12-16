@@ -51,7 +51,7 @@ def steps(client: TestClient, operation: dict) -> list[int]:
 
 @pytest.fixture
 def index(database_url: str):
-    """Чтение индекса напрямую из базы: эндпоинты поиска по индексу добавит шаг 3.1."""
+    """Чтение индекса напрямую из базы: историю файла поиск по индексу не отдает."""
     engine = create_engine(database_url, poolclass=NullPool)
 
     class Index:

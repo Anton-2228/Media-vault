@@ -27,6 +27,10 @@ class FakeWrapper:
         self.steps: dict[str, list[dict]] = {}
         # Файлы хранилища, которые читает сервис доступа: путь — содержимое.
         self.files: dict[str, bytes] = {}
+        # Чтение этих путей отвечает «хранилище недоступно».
+        self.unreadable: set[str] = set()
+        # Индексные записи для поиска: file_id, metadata_path, added_at и что угодно еще.
+        self.index_entries: list[dict] = []
         self.requests: list[httpx.Request] = []
         self.unavailable = False
 
@@ -71,7 +75,11 @@ class FakeWrapper:
                 # проверка, что клиент игнорирует незнакомые поля.
                 cleaned = {"partial_files": 1, "temp_directories": 2, "other": 3}
                 return httpx.Response(200, json=cleaned)
+            case "POST", ["index", "search"]:
+                return self._search(body)
             case "POST", ["storage", "read"]:
+                if body["path"] in self.unreadable:
+                    return httpx.Response(503, json={"code": "storage_unavailable"})
                 if body["path"] not in self.files:
                     return httpx.Response(
                         409, json={"code": "storage_refused", "reason": "path_not_found"}
@@ -106,8 +114,10 @@ class FakeWrapper:
                 return _refused("id_taken", None)
             return httpx.Response(200, json=existing)
 
+        # Операции чтения создаются без выданного id.
+        mutating = body["type"] in {"upload", "replace", "metadata_change", "delete"}
         issued = self.issued.get(body["id"])
-        if (
+        if mutating and (
             issued is None
             or issued["client_id"] != body["client_id"]
             or datetime.fromisoformat(issued["expires_at"]) <= datetime.now(UTC)
@@ -125,7 +135,7 @@ class FakeWrapper:
             }
             return _refused("conflicts", None, conflicts)
 
-        del self.issued[body["id"]]
+        self.issued.pop(body["id"], None)
         now = datetime.now(UTC).isoformat()
         operation = {
             key: body[key]
@@ -144,6 +154,23 @@ class FakeWrapper:
         self.reservations |= {name: body["id"] for name in names}
         self.locks |= {file_id: body["id"] for file_id in body["lock_new_files"]}
         return httpx.Response(201, json=operation)
+
+    def _search(self, body: dict) -> httpx.Response:
+        """Поиск по id файлов и страница после позиции. Остальные фильтры проверяют тесты
+        обертки, здесь важно только, что сервис доступа их передал."""
+
+        def position(entry: dict) -> tuple:
+            return datetime.fromisoformat(entry["added_at"]), entry["file_id"]
+
+        file_ids = body.get("file_ids")
+        found = sorted(
+            (e for e in self.index_entries if file_ids is None or e["file_id"] in file_ids),
+            key=position,
+        )
+        if body.get("after") is not None:
+            found = [entry for entry in found if position(entry) > position(body["after"])]
+        limit = body["limit"]
+        return httpx.Response(200, json={"entries": found[:limit], "more": len(found) > limit})
 
     def _replace_tokens(self, operation_id: str, tokens: list[str]) -> httpx.Response:
         operation = self.operations.get(operation_id)

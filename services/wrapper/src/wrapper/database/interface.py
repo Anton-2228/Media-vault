@@ -8,6 +8,8 @@ from wrapper.database.dto import (
     FileName,
     HistoryEntryDTO,
     IndexEntryDTO,
+    IndexPage,
+    IndexSearch,
     IssuedIdDTO,
     OperationBatch,
     OperationDTO,
@@ -179,6 +181,13 @@ class Database(ABC):
         """Примитив 7: удалить индексную запись файла вместе с его историей, записав шаг.
 
         Записи может уже не быть. Условия шага и повтор — как у `add_step`.
+        """
+
+    @abstractmethod
+    async def search_index(self, search: IndexSearch) -> IndexPage:
+        """Индексные записи по условиям, страницей в порядке даты добавления, затем id файла.
+
+        Чтение: ничего не блокирует, блокировки файлов проверяет вызывающий.
         """
 
     @abstractmethod

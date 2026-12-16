@@ -12,11 +12,12 @@ from typing import Any
 from uuid import UUID
 
 import httpx2 as httpx
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel
 
 
 class OperationType(StrEnum):
     UPLOAD = "upload"  # остальные типы добавят шаги, которые их создают
+    METADATA_QUERY = "metadata_query"
 
 
 class OperationState(StrEnum):
@@ -31,6 +32,7 @@ class OperationState(StrEnum):
     STEPS_ROLLED_BACK = "steps_rolled_back"
     COMPLETED = "completed"
     ROLLED_BACK = "rolled_back"
+    FAILED = "failed"
     NEEDS_INTERVENTION = "needs_intervention"
 
 
@@ -70,6 +72,40 @@ class Step(BaseModel):
     id: UUID
     number: int
     data: dict[str, Any]
+
+
+class IndexPosition(BaseModel):
+    """Место записи в порядке выдачи поиска: дата добавления, затем id файла."""
+
+    added_at: AwareDatetime
+    file_id: UUID
+
+
+class IndexSearch(BaseModel):
+    """Условия поиска по индексу: README.md обертки, «Поиск по индексу». Действуют вместе."""
+
+    file_ids: list[UUID] | None = None
+    client_id: UUID | None = None
+    client_role: str | None = None
+    # Источник, склеенный через «/».
+    source: str | None = None
+    extension: str | None = None
+    after: IndexPosition | None = None
+    limit: int
+
+
+class IndexEntry(BaseModel):
+    """Индексная запись в ответе поиска: только поля, которые нужны сервису доступа."""
+
+    file_id: UUID
+    metadata_path: str
+    added_at: AwareDatetime
+
+
+class IndexPage(BaseModel):
+    entries: list[IndexEntry]
+    # Есть ли подходящие записи после последней в странице.
+    more: bool
 
 
 class FileName(BaseModel):
@@ -188,6 +224,10 @@ class WrapperClient(ABC):
     def roll_back(self, operation: Operation) -> Operation:
         """Примитив 6: compare-and-set в `rolled_back` со снятием резервирований, блокировок и
         токенов."""
+
+    @abstractmethod
+    def search_index(self, search: IndexSearch) -> IndexPage:
+        """Индексные записи по условиям, страницей в порядке даты добавления, затем id файла."""
 
     @abstractmethod
     def read(self, path: str) -> bytes:
@@ -366,6 +406,10 @@ class HttpWrapperClient(WrapperClient):
             {"expected_state": operation.state, "expected_version": operation.version},
         )
         return Operation.model_validate(response.json())
+
+    def search_index(self, search: IndexSearch) -> IndexPage:
+        body = search.model_dump(mode="json", exclude_none=True)
+        return IndexPage.model_validate(self._request("POST", "/index/search", body).json())
 
     def read(self, path: str) -> bytes:
         return self._request("POST", "/storage/read", {"path": path}).content

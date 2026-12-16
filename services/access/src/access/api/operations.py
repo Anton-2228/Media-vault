@@ -5,9 +5,15 @@ from uuid import UUID
 
 from fastapi import APIRouter, Response, status
 
-from access.api.dependencies import ClientDependency, ServiceDependency, SettingsDependency
+from access.api.dependencies import (
+    ClientDependency,
+    QueriesDependency,
+    ServiceDependency,
+    SettingsDependency,
+)
 from access.api.schemas import IssuedIdResponse, OperationResponse, UploadResponse
 from access.operations import UploadRequest
+from access.queries import MetadataPage, MetadataQueryRequest
 
 router = APIRouter()
 
@@ -38,6 +44,13 @@ def create_upload(
         # ttl токена — крайний срок «создана»: повтор создания его не продлевает.
         expires_at=upload.operation.deadline if issued else None,
     )
+
+
+@router.post("/metadata-queries")
+def query_metadata(
+    body: MetadataQueryRequest, client: ClientDependency, queries: QueriesDependency
+) -> MetadataPage:
+    return queries.query(client, body)
 
 
 @router.get("/operations/{operation_id}")

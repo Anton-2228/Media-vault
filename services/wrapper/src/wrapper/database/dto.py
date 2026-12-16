@@ -161,6 +161,42 @@ class IndexEntryDTO(BaseModel):
     modified_at: datetime
 
 
+class ClientRole(StrEnum):
+    """Как сервис-пользователь связан с файлом в фильтре поиска."""
+
+    ANY = "any"  # встречается в истории
+    ADDED = "added"  # первая запись истории
+    LAST_MODIFIED = "last_modified"  # последняя запись истории
+
+
+class IndexPosition(BaseModel):
+    """Место записи в порядке выдачи поиска: дата добавления, затем id файла."""
+
+    added_at: AwareDatetime
+    file_id: UUID
+
+
+class IndexSearch(BaseModel):
+    """Условия поиска по индексу. Заданные условия действуют вместе, без условий подходят все."""
+
+    file_ids: list[UUID] | None = Field(None, max_length=1000)
+    client_id: UUID | None = None
+    client_role: ClientRole = ClientRole.ANY
+    # Источник, склеенный через «/»: подходят он сам и его подисточники.
+    source: str | None = Field(None, min_length=1)
+    # Без учета регистра. Пустая строка — файлы без расширения.
+    extension: str | None = None
+    # Выдача начинается после этой позиции.
+    after: IndexPosition | None = None
+    limit: int = Field(100, ge=1, le=1000)
+
+
+class IndexPage(BaseModel):
+    entries: list[IndexEntryDTO]
+    # Есть ли подходящие записи после последней в странице.
+    more: bool
+
+
 class HistoryEntryDTO(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

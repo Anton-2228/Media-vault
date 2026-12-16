@@ -12,6 +12,7 @@ from access.metrics import MetricsMiddleware, metrics
 from access.operations import OperationsService
 from access.owner import OwnerActions
 from access.policy import AccessPolicy
+from access.queries import MetadataQueries
 from access.results import ResultConsumer
 from access.settings import Settings
 from access.tokens import TokenSigner
@@ -60,6 +61,12 @@ def create_app(
         issued_id_ttl=timedelta(seconds=settings.issued_id_ttl),
         upload_token_ttl=timedelta(seconds=settings.upload_token_ttl),
         max_file_size=settings.max_file_size,
+    )
+    app.state.queries = MetadataQueries(
+        wrapper,
+        policy,
+        deadline=timedelta(seconds=settings.query_deadline),
+        max_page_size=settings.max_page_size,
     )
     app.state.transfers = TransfersService(
         wrapper,

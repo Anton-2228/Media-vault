@@ -5,17 +5,20 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, tuple_, update
+from sqlalchemy import delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from wrapper.database.dto import (
+    ClientRole,
     CreationConflicts,
     FileName,
     HistoryEntryDTO,
     IndexEntryDTO,
+    IndexPage,
+    IndexSearch,
     IssuedIdDTO,
     OperationBatch,
     OperationDTO,
@@ -32,7 +35,12 @@ from wrapper.database.errors import (
     RefusalReason,
 )
 from wrapper.database.interface import Database
-from wrapper.database.mappers import IssuedIdMapper, OperationMapper, StepMapper
+from wrapper.database.mappers import (
+    IndexEntryMapper,
+    IssuedIdMapper,
+    OperationMapper,
+    StepMapper,
+)
 from wrapper.database.models import (
     FileLockModel,
     HistoryEntryModel,
@@ -313,6 +321,53 @@ class PostgresDatabase(Database):
             return OperationBatch(
                 total=total, operations=[OperationMapper.to_dto(model) for model in operations]
             )
+
+    async def search_index(self, search: IndexSearch) -> IndexPage:
+        index = IndexEntryModel
+        conditions = []
+        if search.file_ids is not None:
+            conditions.append(index.file_id.in_(search.file_ids))
+        if search.client_id is not None:
+            in_history = (
+                select(HistoryEntryModel.file_id)
+                .where(
+                    HistoryEntryModel.file_id == index.file_id,
+                    HistoryEntryModel.client_id == search.client_id,
+                )
+                .exists()
+            )
+            conditions.append(
+                {
+                    ClientRole.ANY: in_history,
+                    ClientRole.ADDED: index.added_by == search.client_id,
+                    ClientRole.LAST_MODIFIED: index.modified_by == search.client_id,
+                }[search.client_role]
+            )
+        if search.source is not None:
+            # Префикс с «/»: подисточники «a/b» подходят, а «a/bc» — нет.
+            conditions.append(
+                or_(
+                    index.source == search.source,
+                    index.source.startswith(f"{search.source}/", autoescape=True),
+                )
+            )
+        if search.extension is not None:
+            conditions.append(func.lower(index.extension) == func.lower(search.extension))
+        if search.after is not None:
+            conditions.append(
+                tuple_(index.added_at, index.file_id)
+                > tuple_(search.after.added_at, search.after.file_id)
+            )
+        # Одна лишняя запись говорит, есть ли следующая страница.
+        statement = (
+            select(index)
+            .where(*conditions)
+            .order_by(index.added_at, index.file_id)
+            .limit(search.limit + 1)
+        )
+        async with self._transaction() as session:
+            found = [IndexEntryMapper.to_dto(entry) for entry in await session.scalars(statement)]
+        return IndexPage(entries=found[: search.limit], more=len(found) > search.limit)
 
     async def complete_operation(
         self, operation_id: UUID, *, expected_state: OperationState, expected_version: int
