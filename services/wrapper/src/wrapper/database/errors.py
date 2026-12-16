@@ -15,6 +15,7 @@ class RefusalReason(StrEnum):
     TRANSITION_NOT_ALLOWED = "transition_not_allowed"
     NAME_TAKEN = "name_taken"
     TOKEN_NOT_FOUND = "token_not_found"
+    TOKEN_EXPIRED = "token_expired"
 
 
 class DatabaseUnavailableError(Exception):

@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 
 import pytest
-from conftest import walk
+from conftest import issue, new_operation, walk
 from fastapi.testclient import TestClient
 from race import ATTEMPTS, race
 
@@ -111,3 +111,19 @@ def test_token_of_an_operation_not_in_created_is_refused_and_not_spent(
     assert_refused(start_upload(client, token), "state_mismatch")
     walk(client, rolling_back, "rolled_back")
     assert_refused(start_upload(client, token), "token_not_found")
+
+
+def test_token_past_the_deadline_of_created_is_refused(client: TestClient):
+    """ttl токена — крайний срок `created`: после него токен не действует, даже пока операцию
+    не откатили."""
+    body = new_operation(type="upload", deadline="2020-01-01T00:00:00Z")
+    issue(client, body)
+    operation = client.post("/operations", json=body).json()
+    token = new_token()
+    replace_tokens(client, operation, token)
+
+    response = start_upload(client, token)
+
+    assert_refused(response, "token_expired")
+    assert response.json()["operation"] == operation
+    assert client.get(f"/operations/{operation['id']}").json() == operation

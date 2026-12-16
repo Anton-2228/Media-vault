@@ -434,6 +434,10 @@ class PostgresDatabase(Database):
             # Сначала строка операции, потом строка токена: тот же порядок, что в replace_tokens
             # и при откате, поэтому взаимной блокировки нет.
             locked = await self._lock(session, operation_id)
+            # ttl токена — крайний срок `created`: просроченный токен не действует и тогда, когда
+            # периодическая задача сервиса доступа еще не откатила операцию.
+            if locked.deadline <= await session.scalar(select(func.now())):
+                raise PrimitiveRefusedError(operation_id, RefusalReason.TOKEN_EXPIRED, locked)
             operation = await self._compare_and_set(
                 session,
                 operation_id,

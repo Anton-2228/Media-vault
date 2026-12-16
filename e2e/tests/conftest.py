@@ -7,7 +7,7 @@
 import json
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -61,16 +61,26 @@ class Gateway:
         assert response.status_code == 201, response.text
         return response.json()["operation_id"]
 
-    def upload(self, token: str, content: bytes) -> httpx.Response:
-        """Ответ проверки токена, если она отказала, иначе ответ обертки на прием файла."""
+    def check(self, token: str, content: bytes) -> httpx.Response:
+        """Проверка одноразового токена загрузки, как ее вызывает gateway."""
         # Проверка получает заголовки исходного запроса, в том числе его Content-Length.
-        check = self._access.put(
+        return self._access.put(
             "/ext-authz/transfers/upload", headers={"X-Transfer-Token": token}, content=content
         )
+
+    def upload(
+        self, token: str, content: bytes, sent: Iterable[bytes] | None = None
+    ) -> httpx.Response:
+        """Ответ проверки токена, если она отказала, иначе ответ обертки на прием файла.
+
+        `sent` — тело, которое дошло до обертки вместо `content`, например оборванное.
+        """
+        check = self.check(token, content)
         if check.status_code != 200:
             return check
         headers = {name: check.headers[name] for name in TRANSFER_HEADERS}
-        return self._wrapper.put("/transfers/upload", headers=headers, content=content)
+        body = content if sent is None else sent
+        return self._wrapper.put("/transfers/upload", headers=headers, content=body)
 
     def wait_until_final(self, operation_id: str) -> str:
         """Состояние операции, как только оно конечное, или последнее по истечении срока."""
@@ -89,6 +99,17 @@ class Wrapper:
 
     def __init__(self, http: httpx.Client) -> None:
         self._http = http
+
+    def operation(self, operation_id: str) -> dict[str, Any]:
+        """Операция целиком: `params`, `deadline` и остальное, контракт — `README.md` обертки."""
+        response = self._http.get(f"/operations/{operation_id}")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def steps(self, operation_id: str) -> list[dict[str, Any]]:
+        response = self._http.get(f"/operations/{operation_id}/steps")
+        assert response.status_code == 200, response.text
+        return response.json()
 
     def file_info(self, path: str) -> dict[str, Any]:
         response = self._http.post("/storage/file-info", json={"path": path, "sha256": True})

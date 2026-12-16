@@ -67,7 +67,7 @@ uv run celery -A access.beat --quiet beat
 | `ACCESS_PORT` | `8000` | Порт, на котором слушает сервис, а у воркера Celery — его сервер метрик |
 | `ACCESS_LOG_LEVEL` | `INFO` | Уровень логов |
 
-Подставляются в `compose.yaml`: `ACCESS_WRAPPER_URL`, `ACCESS_TOKEN_KEY` (по умолчанию ключ для разработки), `ACCESS_UPLOAD_URL`, `ACCESS_KAFKA_BOOTSTRAP_SERVERS`, `ACCESS_KAFKA_MAX_MESSAGE_BYTES`, `ACCESS_REDIS_URL`, `ACCESS_LOG_LEVEL` — одинаково сервису, воркеру и beat — и `ACCESS_PUBLISHED_PORT` (по умолчанию `8002`) — порт сервиса на `127.0.0.1`.
+Подставляются в `compose.yaml`: `ACCESS_WRAPPER_URL`, `ACCESS_TOKEN_KEY` (по умолчанию ключ для разработки), `ACCESS_UPLOAD_URL`, `ACCESS_KAFKA_BOOTSTRAP_SERVERS`, `ACCESS_KAFKA_MAX_MESSAGE_BYTES`, `ACCESS_REDIS_URL`, `ACCESS_LOG_LEVEL`, `ACCESS_UPLOAD_TOKEN_TTL`, `ACCESS_MAX_TRANSFER_DURATION`, `ACCESS_OPERATIONS_CHECK_INTERVAL` (последние три сокращают сквозные тесты, `e2e/README.md`) — одинаково сервису, воркеру и beat — и `ACCESS_PUBLISHED_PORT` (по умолчанию `8002`) — порт сервиса на `127.0.0.1`.
 
 ## Тесты и проверка стиля
 
@@ -178,7 +178,7 @@ Gateway ставит их по ответу сервиса авторизаци�
 
 | Код | Тело | Когда |
 |---|---|---|
-| 401 | `{"code": "token_invalid"}` | Нет токена, неверная подпись, токен уже использован, заменен повтором создания, аннулирован откатом, или его операция больше не ждет загрузку |
+| 401 | `{"code": "token_invalid"}` | Нет токена, неверная подпись, токен уже использован, заменен повтором создания, аннулирован откатом, его ttl истек, или его операция больше не ждет загрузку |
 | 411 | `{"code": "length_required"}` | Нет `Content-Length` |
 | 413 | `{"code": "content_too_large"}` | `Content-Length` больше `ACCESS_MAX_FILE_SIZE` |
 | 503 | `{"code": "storage_unavailable"}` | Обертка недоступна. Токен не израсходован |
