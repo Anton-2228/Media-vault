@@ -1,14 +1,17 @@
 """Общее для сквозных тестов: клиент вместо gateway, чтения обертки и топика событий.
 
 Система поднята корневым compose. Тесты работают с ней только через сетевые интерфейсы:
-сервис доступа, обертку и кафку. Адреса — из переменных окружения, см. `README.md`.
+сервис доступа, обертку и кафку. Адреса — из переменных окружения, см. `README.md`. Сценарии
+сбоев, кроме того, останавливают и запускают сервисы корневого compose (`Compose`).
 """
 
 import json
 import os
+import subprocess
 import time
 from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -19,10 +22,13 @@ from confluent_kafka import Consumer, KafkaException, TopicPartition
 
 ACCESS_URL = os.environ.get("E2E_ACCESS_URL", "http://127.0.0.1:8002")
 WRAPPER_URL = os.environ.get("E2E_WRAPPER_URL", "http://127.0.0.1:8001")
+PROCESSING_URL = os.environ.get("E2E_PROCESSING_URL", "http://127.0.0.1:8003")
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("E2E_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092")
 EVENTS_TOPIC = os.environ.get("E2E_EVENTS_TOPIC", "file-events")
 # Сколько ждать, пока операция дойдет до конечного состояния, секунды.
 TIMEOUT = float(os.environ.get("E2E_TIMEOUT", "60"))
+# Корень репозитория: там лежит корневой docker-compose.yml.
+ROOT = Path(__file__).resolve().parents[2]
 
 FINAL_STATES = {"completed", "rolled_back", "failed", "needs_intervention"}
 # Заголовки из ответа проверки токена, которые gateway ставит в запрос к обертке.
@@ -197,6 +203,83 @@ class Events:
             return events
         finally:
             consumer.close()
+
+
+class Compose:
+    """Сервисы корневого compose для сценариев сбоев: остановка, запуск, пауза, команда внутри
+    контейнера. Что тест остановил или поставил на паузу, фикстура `compose` возвращает."""
+
+    # Сервисы, которые после запуска готовы, когда отвечают на `/metrics`.
+    _URLS = {"access": ACCESS_URL, "wrapper": WRAPPER_URL, "processing": PROCESSING_URL}
+
+    def __init__(self) -> None:
+        self._stopped: set[str] = set()
+        self._paused: set[str] = set()
+
+    def run(self, *args: str, check: bool = True) -> str:
+        done = subprocess.run(
+            ["docker", "compose", *args], cwd=ROOT, capture_output=True, text=True, check=False
+        )
+        assert done.returncode == 0 or not check, done.stderr
+        return done.stdout
+
+    def stop(self, service: str) -> None:
+        """Штатная остановка: SIGTERM, через 10 секунд SIGKILL."""
+        self.run("stop", service)
+        self._stopped.add(service)
+
+    def kill(self, service: str) -> None:
+        """Падение: SIGKILL, сервис ничего не успевает доделать."""
+        self.run("kill", service)
+        self._stopped.add(service)
+
+    def start(self, service: str) -> None:
+        """Запустить и дождаться, пока сервис начнет отвечать."""
+        self.run("start", service)
+        self._stopped.discard(service)
+        if service in self._URLS:
+            _wait_ready(self._URLS[service])
+
+    def pause(self, service: str) -> None:
+        """Заморозить процессы контейнера: соединения принимаются, ответов нет."""
+        self.run("pause", service)
+        self._paused.add(service)
+
+    def unpause(self, service: str) -> None:
+        self.run("unpause", service)
+        self._paused.discard(service)
+
+    def exec(self, service: str, *command: str) -> str:
+        return self.run("exec", "-T", service, *command)
+
+    def setting(self, service: str, name: str) -> str | None:
+        """Значение переменной окружения в контейнере сервиса, `None` — не задана."""
+        return self.run("exec", "-T", service, "printenv", name, check=False).strip() or None
+
+    def restore(self) -> None:
+        for service in list(self._paused):
+            self.unpause(service)
+        for service in list(self._stopped):
+            self.start(service)
+
+
+def _wait_ready(url: str) -> None:
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        try:
+            if httpx.get(f"{url}/metrics", timeout=1).status_code == 200:
+                return
+        except httpx.TransportError:
+            pass
+        assert time.monotonic() < deadline, f"{url} не отвечает"
+        time.sleep(0.2)
+
+
+@pytest.fixture
+def compose() -> Iterator[Compose]:
+    compose = Compose()
+    yield compose
+    compose.restore()
 
 
 @pytest.fixture

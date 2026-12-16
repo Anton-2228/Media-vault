@@ -67,7 +67,7 @@ uv run celery -A access.beat --quiet beat
 | `ACCESS_PORT` | `8000` | Порт, на котором слушает сервис, а у воркера Celery — его сервер метрик |
 | `ACCESS_LOG_LEVEL` | `INFO` | Уровень логов |
 
-Подставляются в `compose.yaml`: `ACCESS_WRAPPER_URL`, `ACCESS_TOKEN_KEY` (по умолчанию ключ для разработки), `ACCESS_UPLOAD_URL`, `ACCESS_KAFKA_BOOTSTRAP_SERVERS`, `ACCESS_KAFKA_MAX_MESSAGE_BYTES`, `ACCESS_REDIS_URL`, `ACCESS_LOG_LEVEL`, `ACCESS_UPLOAD_TOKEN_TTL`, `ACCESS_MAX_TRANSFER_DURATION`, `ACCESS_OPERATIONS_CHECK_INTERVAL` (последние три сокращают сквозные тесты, `e2e/README.md`) — одинаково сервису, воркеру и beat — и `ACCESS_PUBLISHED_PORT` (по умолчанию `8002`) — порт сервиса на `127.0.0.1`.
+Подставляются в `compose.yaml`: `ACCESS_WRAPPER_URL`, `ACCESS_TOKEN_KEY` (по умолчанию ключ для разработки), `ACCESS_UPLOAD_URL`, `ACCESS_KAFKA_BOOTSTRAP_SERVERS`, `ACCESS_KAFKA_MAX_MESSAGE_BYTES`, `ACCESS_REDIS_URL`, `ACCESS_LOG_LEVEL`, `ACCESS_UPLOAD_TOKEN_TTL`, `ACCESS_MAX_TRANSFER_DURATION`, `ACCESS_OPERATIONS_CHECK_INTERVAL`, `ACCESS_JOB_RESULT_TIMEOUT`, `ACCESS_OWNER_ACTION_DELAY`, `ACCESS_RESEND_DELAY` (последние шесть сокращают сквозные тесты, `e2e/README.md`) — одинаково сервису, воркеру и beat — и `ACCESS_PUBLISHED_PORT` (по умолчанию `8002`) — порт сервиса на `127.0.0.1`.
 
 ## Тесты и проверка стиля
 
