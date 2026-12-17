@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select, tuple_, update
+from sqlalchemy import delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -26,6 +26,8 @@ from wrapper.database.dto import (
     OperationState,
     OperationType,
     ServiceFields,
+    SourceDTO,
+    SourceListing,
     StepDTO,
 )
 from wrapper.database.errors import (
@@ -368,6 +370,41 @@ class PostgresDatabase(Database):
         async with self._transaction() as session:
             found = [IndexEntryMapper.to_dto(entry) for entry in await session.scalars(statement)]
         return IndexPage(entries=found[: search.limit], more=len(found) > search.limit)
+
+    async def find_locked(self, file_ids: Collection[UUID]) -> list[UUID]:
+        statement = select(FileLockModel.file_id).where(FileLockModel.file_id.in_(file_ids))
+        async with self._transaction() as session:
+            return list(await session.scalars(statement))
+
+    async def list_sources(self, source: str | None) -> SourceListing:
+        index = IndexEntryModel
+        conditions = []
+        # Остаток источника записи под переданным: его первый элемент — источник следующего уровня.
+        rest = index.source
+        if source is not None:
+            prefix = f"{source}/"
+            conditions.append(index.source.startswith(prefix, autoescape=True))
+            rest = func.substr(index.source, len(prefix) + 1)
+        nested = func.strpos(rest, "/") > 0
+        child = func.split_part(rest, "/", 1)
+        # shortcut: группировка читает все записи под источником, для корня — весь индекс;
+        # если листинг корня станет медленным, нужен отдельный счетчик по источникам.
+        statement = (
+            select(child, func.bool_or(nested), func.count().filter(~nested))
+            .where(*conditions)
+            .group_by(child)
+            .order_by(child)
+        )
+        async with self._transaction() as session:
+            rows = (await session.execute(statement)).all()
+            found = source is None or bool(rows)
+            if not found:
+                # Подисточников нет, но источник есть, если файлы лежат прямо в нем.
+                found = await session.scalar(select(exists().where(index.source == source)))
+        sources = [
+            SourceDTO(name=name, has_subsources=deeper, files=files) for name, deeper, files in rows
+        ]
+        return SourceListing(exists=found, sources=sources)
 
     async def complete_operation(
         self, operation_id: UUID, *, expected_state: OperationState, expected_version: int

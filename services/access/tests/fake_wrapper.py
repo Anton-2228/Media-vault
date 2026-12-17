@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import httpx2 as httpx
@@ -29,8 +30,12 @@ class FakeWrapper:
         self.files: dict[str, bytes] = {}
         # Чтение этих путей отвечает «хранилище недоступно».
         self.unreadable: set[str] = set()
-        # Индексные записи для поиска: file_id, metadata_path, added_at и что угодно еще.
+        # Индексные записи для поиска: поля `IndexEntry` сервиса доступа и что угодно еще.
         self.index_entries: list[dict] = []
+        # Вызываются при чтении пути, до ответа: так тест вклинивается между чтениями.
+        self.read_hooks: dict[str, Callable[[], None]] = {}
+        # Ответы списка источников по источнику; для остальных источника нет.
+        self.listings: dict[str | None, list[dict]] = {}
         self.requests: list[httpx.Request] = []
         self.unavailable = False
 
@@ -77,7 +82,15 @@ class FakeWrapper:
                 return httpx.Response(200, json=cleaned)
             case "POST", ["index", "search"]:
                 return self._search(body)
+            case "POST", ["file-locks", "check"]:
+                locked = [file_id for file_id in body["file_ids"] if file_id in self.locks]
+                return httpx.Response(200, json={"locked": locked})
+            case "POST", ["index", "sources"]:
+                sources = self.listings.get(body["source"])
+                listing = {"exists": sources is not None, "sources": sources or []}
+                return httpx.Response(200, json=listing)
             case "POST", ["storage", "read"]:
+                self.read_hooks.get(body["path"], lambda: None)()
                 if body["path"] in self.unreadable:
                     return httpx.Response(503, json={"code": "storage_unavailable"})
                 if body["path"] not in self.files:

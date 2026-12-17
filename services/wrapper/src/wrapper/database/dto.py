@@ -197,6 +197,21 @@ class IndexPage(BaseModel):
     more: bool
 
 
+class SourceDTO(BaseModel):
+    """Источник следующего уровня: элемент источника и что под ним."""
+
+    name: str
+    has_subsources: bool
+    # Файлы непосредственно в источнике, без файлов подисточников.
+    files: int
+
+
+class SourceListing(BaseModel):
+    # Есть ли файлы в переданном источнике или его подисточниках. Корень есть всегда.
+    exists: bool
+    sources: list[SourceDTO]
+
+
 class HistoryEntryDTO(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -1,14 +1,18 @@
-"""Операции чтения, которые выполняются внутри одного запроса: запрос метаинформации.
+"""Операции чтения, которые выполняются внутри одного запроса: запрос метаинформации и запрос
+списка источников.
 
 Id такой операции назначает сервис доступа, заранее выданный id не нужен. Операция проходит
 из «создана» в «завершена» или «ошибка» в том же запросе, а крайний срок «создана» нужен на
-случай, если сервис упал посреди запроса.
+случай, если сервис упал посреди запроса: тогда операцию переводит в «ошибка» задача крайних
+сроков.
 """
 
 import json
 import logging
 import unicodedata
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Any
@@ -17,6 +21,7 @@ from uuid import UUID, uuid4
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field
 
 from access import naming
+from access.metrics import METADATA_DIVERGENCES
 from access.operations import Client, RejectedError
 from access.policy import AccessPolicy
 from access.wrapper_client import (
@@ -26,6 +31,8 @@ from access.wrapper_client import (
     Operation,
     OperationState,
     OperationType,
+    Source,
+    StorageRefusedError,
     WrapperClient,
 )
 
@@ -33,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 # Столько id принимает поиск обертки за один вызов.
 MAX_FILE_IDS = 1000
+
+SourceElements = Annotated[list[str], AfterValidator(naming.source)]
 
 
 class ClientRole(StrEnum):
@@ -63,7 +72,7 @@ class Filters(BaseModel):
     # Без `client_id` не действует.
     client_role: ClientRole = ClientRole.ANY
     # Подходят файлы источника и всех его подисточников.
-    source: Annotated[list[str], AfterValidator(naming.source)] | None = None
+    source: SourceElements | None = None
     # Тип файла — расширение без точки, без учета регистра.
     extension: (
         Annotated[str, AfterValidator(lambda value: unicodedata.normalize("NFC", value))] | None
@@ -85,11 +94,38 @@ class MetadataPage(BaseModel):
     operation_id: UUID
     # Json с метаинформацией каждого найденного файла целиком.
     files: list[dict[str, Any]]
+    # Найденные файлы, над которыми идет изменяющая операция: их метаинформация не отдается.
+    changing: list[UUID]
     # Нет, если страница последняя.
     next_cursor: str | None
 
 
-class MetadataQueries:
+class SourceListingRequest(BaseModel):
+    """Без источника — верхний уровень, с источником — его подисточники."""
+
+    source: SourceElements | None = None
+
+
+class SourceListingPage(BaseModel):
+    operation_id: UUID
+    sources: list[Source]
+
+
+def _matches(entry: IndexEntry, content: Any) -> bool:
+    """Json соответствует индексной записи: тот же файл, то же содержимое, та же последняя
+    запись истории. Иначе одна из сторон отстала от другой."""
+    try:
+        system = content["system"]
+        return (
+            system["file_id"] == str(entry.file_id)
+            and system["sha256"] == entry.sha256
+            and datetime.fromisoformat(system["history"][-1]["changed_at"]) == entry.modified_at
+        )
+    except KeyError, IndexError, TypeError, ValueError:
+        return False
+
+
+class ReadQueries:
     def __init__(
         self,
         wrapper: WrapperClient,
@@ -103,13 +139,8 @@ class MetadataQueries:
         self._deadline = deadline
         self._max_page_size = max_page_size
 
-    def query(self, client: Client, request: MetadataQueryRequest) -> MetadataPage:
-        if not self._policy.allows(client.id, OperationType.METADATA_QUERY, request.file_ids or ()):
-            logger.info(
-                "metadata query rejected", extra={"client_id": client.id, "reason": "forbidden"}
-            )
-            raise RejectedError("forbidden")
-
+    def query_metadata(self, client: Client, request: MetadataQueryRequest) -> MetadataPage:
+        self._check_policy(client, OperationType.METADATA_QUERY, request.file_ids or ())
         filters = request.filters
         search = IndexSearch(
             file_ids=request.file_ids,
@@ -120,42 +151,145 @@ class MetadataQueries:
             after=request.cursor,
             limit=min(request.limit, self._max_page_size),
         )
+        # Что запрошено: после проверки и приведения к NFC, с фактическим размером страницы.
+        params = request.model_dump(mode="json") | {"limit": search.limit}
+        with self._operation(client, OperationType.METADATA_QUERY, params) as (operation, context):
+            page = self._wrapper.search_index(search)
+            files, changing, diverged = self._read(page.entries, context)
+            # По последней найденной записи, даже если она изменяется: иначе ее бы отдали снова.
+            next_cursor = _encode_cursor(page.entries[-1]) if page.more else None
+            self._complete(
+                operation,
+                {
+                    "type": "query_result",
+                    "found": len(files),
+                    "changing": [str(file_id) for file_id in changing],
+                    "diverged": [str(file_id) for file_id in diverged],
+                    "next_cursor": next_cursor,
+                },
+            )
+        logger.info(
+            "metadata query completed",
+            extra=context | {"found": len(files), "changing": len(changing)},
+        )
+        return MetadataPage(
+            operation_id=operation.id, files=files, changing=changing, next_cursor=next_cursor
+        )
+
+    def list_sources(self, client: Client, request: SourceListingRequest) -> SourceListingPage:
+        """Источники следующего уровня. Считаются только по индексу, блокировок не учитывают."""
+        self._check_policy(client, OperationType.SOURCE_LISTING, ())
+        source = "/".join(request.source) if request.source else None
+        params = request.model_dump(mode="json")
+        with self._operation(client, OperationType.SOURCE_LISTING, params) as (operation, context):
+            listing = self._wrapper.list_sources(source)
+            if not listing.exists:
+                raise RejectedError("source_not_found", {"operation_id": str(operation.id)})
+            self._complete(operation, {"type": "listing_result", "found": len(listing.sources)})
+        logger.info("source listing completed", extra=context | {"found": len(listing.sources)})
+        return SourceListingPage(operation_id=operation.id, sources=listing.sources)
+
+    def _read(
+        self, entries: list[IndexEntry], context: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], list[UUID], list[UUID]]:
+        """Json найденных файлов, id изменяемых и id файлов, у которых json расходится с индексом.
+
+        Блокировки проверяются после чтения json: изменяющая операция могла начаться между
+        чтением индекса и чтением json, и прочитанное тогда может оказаться корзиной операции.
+        """
+        contents = {entry.file_id: self._read_json(entry) for entry in entries}
+        locked = self._wrapper.find_locked(contents) if contents else set()
+        unmatched = [
+            file_id
+            for file_id, content in contents.items()
+            if content is None and file_id not in locked
+        ]
+        diverged = []
+        if unmatched:
+            # Операция могла завершиться между чтением индекса и чтением json: один повтор.
+            # Файла, удаленного за это время, в индексе уже нет, и в ответ он не попадает.
+            search = IndexSearch(file_ids=unmatched, limit=len(unmatched))
+            for entry in self._wrapper.search_index(search).entries:
+                contents[entry.file_id] = self._read_json(entry)
+                if contents[entry.file_id] is None:
+                    diverged.append(entry.file_id)
+            # Изменяющая операция могла начаться и во время повтора.
+            locked |= self._wrapper.find_locked(diverged) if diverged else set()
+            diverged = [file_id for file_id in diverged if file_id not in locked]
+            for file_id in diverged:
+                logger.error(
+                    "metadata json diverges from the index", extra=context | {"file_id": file_id}
+                )
+            METADATA_DIVERGENCES.inc(len(diverged))
+        files = [
+            content
+            for file_id, content in contents.items()
+            if content is not None and file_id not in locked
+        ]
+        return files, [file_id for file_id in contents if file_id in locked], diverged
+
+    def _read_json(self, entry: IndexEntry) -> dict[str, Any] | None:
+        """Json файла или `None`, если его нет по пути из индекса или он не соответствует
+        индексной записи."""
+        try:
+            content = json.loads(self._wrapper.read(entry.metadata_path))
+        except StorageRefusedError, ValueError:
+            return None
+        return content if _matches(entry, content) else None
+
+    def _check_policy(
+        self, client: Client, type: OperationType, file_ids: Collection[UUID]
+    ) -> None:
+        if not self._policy.allows(client.id, type, file_ids):
+            logger.info(
+                "read rejected",
+                extra={"client_id": client.id, "type": type, "reason": "forbidden"},
+            )
+            raise RejectedError("forbidden")
+
+    @contextmanager
+    def _operation(
+        self, client: Client, type: OperationType, params: dict[str, Any]
+    ) -> Iterator[tuple[Operation, dict[str, Any]]]:
+        """Операция чтения в «создана» на время блока. Блок, который не завершил операцию
+        (`_complete`) и бросил исключение, переводит ее в «ошибка»."""
         operation, _ = self._wrapper.create_operation(
             operation_id=uuid4(),
-            type=OperationType.METADATA_QUERY,
-            # Что запрошено: после проверки и приведения к NFC, с фактическим размером страницы.
-            params=request.model_dump(mode="json") | {"limit": search.limit},
+            type=type,
+            params=params,
             client_id=client.id,
             client_name=client.name,
             deadline=datetime.now(UTC) + self._deadline,
         )
-        context = {"operation_id": operation.id, "client_id": client.id}
+        context = {"operation_id": operation.id, "client_id": client.id, "type": type}
         try:
-            page = self._wrapper.search_index(search)
-            # shortcut: json, которого нет по пути из индекса, проваливает весь запрос; блокировки
-            # и расхождение индекса с json разбирает шаг 3.1б.
-            files = [json.loads(self._wrapper.read(entry.metadata_path)) for entry in page.entries]
-            next_cursor = _encode_cursor(page.entries[-1]) if page.more else None
-            self._wrapper.add_step(
-                operation.id,
-                step_id=uuid4(),
-                number=1,
-                expected_state=OperationState.CREATED,
-                data={"type": "query_result", "found": len(files), "next_cursor": next_cursor},
-            )
-            self._wrapper.complete(operation)
-        except Exception:
-            self._fail(operation, context)
+            yield operation, context
+        except Exception as error:
+            self._fail(operation, context, error)
             raise
-        logger.info("metadata query completed", extra=context | {"found": len(files)})
-        return MetadataPage(operation_id=operation.id, files=files, next_cursor=next_cursor)
 
-    def _fail(self, operation: Operation, context: dict[str, Any]) -> None:
-        """Поиск или чтение не удались: операция переводится в «ошибка». Саму ошибку пишет в лог
-        обработчик ответа."""
-        logger.warning("metadata query failed", extra=context)
+    def _complete(self, operation: Operation, result: dict[str, Any]) -> None:
+        """Итог — шагом, затем перевод в «завершена»."""
+        self._wrapper.add_step(
+            operation.id,
+            step_id=uuid4(),
+            number=1,
+            expected_state=OperationState.CREATED,
+            data=result,
+        )
+        self._wrapper.complete(operation)
+
+    def _fail(self, operation: Operation, context: dict[str, Any], error: Exception) -> None:
+        """Операция переводится в «ошибка». Отказ запросу пишется в INFO, ошибку чтения пишет
+        в лог обработчик ответа."""
+        if isinstance(error, RejectedError):
+            logger.info("read operation rejected", extra=context | {"reason": error.code})
+        else:
+            logger.warning("read operation failed", extra=context)
         try:
             self._wrapper.transition(operation, OperationState.FAILED)
-        except Exception as error:
+        except Exception as transition_error:
             # Операцию в «создана» переведет в «ошибка» задача крайних сроков.
-            logger.warning("metadata query left in created", extra=context | {"error": str(error)})
+            logger.warning(
+                "read operation left in created", extra=context | {"error": str(transition_error)}
+            )

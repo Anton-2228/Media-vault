@@ -13,6 +13,10 @@ TOKENS_BAD_SIGNATURE = Counter(
     "one_time_tokens_bad_signature",
     "One-time tokens rejected by signature, without a request to the knowledge base.",
 )
+METADATA_DIVERGENCES = Counter(
+    "metadata_index_divergences",
+    "Files whose metadata json is missing or does not match the index entry after a re-read.",
+)
 # Метрики периодических задач живут в процессе воркера Celery и отдаются его сервером метрик.
 # shortcut: значения Gauge задает воркер, выполнивший последнюю задачу; при нескольких воркерах
 # у остальных они устаревают, поэтому в запросах брать max. Пересмотреть на шаге 7.3.

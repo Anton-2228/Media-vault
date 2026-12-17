@@ -13,7 +13,12 @@ from access.api.dependencies import (
 )
 from access.api.schemas import IssuedIdResponse, OperationResponse, UploadResponse
 from access.operations import UploadRequest
-from access.queries import MetadataPage, MetadataQueryRequest
+from access.queries import (
+    MetadataPage,
+    MetadataQueryRequest,
+    SourceListingPage,
+    SourceListingRequest,
+)
 
 router = APIRouter()
 
@@ -50,7 +55,14 @@ def create_upload(
 def query_metadata(
     body: MetadataQueryRequest, client: ClientDependency, queries: QueriesDependency
 ) -> MetadataPage:
-    return queries.query(client, body)
+    return queries.query_metadata(client, body)
+
+
+@router.post("/source-listings")
+def list_sources(
+    body: SourceListingRequest, client: ClientDependency, queries: QueriesDependency
+) -> SourceListingPage:
+    return queries.list_sources(client, body)
 
 
 @router.get("/operations/{operation_id}")

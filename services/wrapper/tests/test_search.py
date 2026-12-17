@@ -1,6 +1,7 @@
 import uuid
 
 import pytest
+from conftest import issue, new_operation
 from fastapi.testclient import TestClient
 
 ADDED_AT = "2026-12-12T10:00:00Z"
@@ -190,3 +191,81 @@ def test_all_files_fit_one_page_without_more(client: TestClient, put, root: str)
 )
 def test_invalid_conditions_are_rejected(client: TestClient, conditions: dict):
     assert client.post("/index/search", json=conditions).status_code == 422
+
+
+def sources(client: TestClient, source: str | None = None) -> dict:
+    response = client.post("/index/sources", json={"source": source} if source else {})
+    assert response.status_code == 200, response.json()
+    return response.json()
+
+
+def test_sources_list_only_the_next_level_with_direct_file_counts(
+    client: TestClient, put, root: str
+):
+    put(f"{root}/a/b", "1.jpg")
+    put(f"{root}/a/b", "2.jpg")
+    put(f"{root}/a/b/c", "3.jpg")
+    put(f"{root}/a/b/c/d", "4.jpg")
+    put(f"{root}/a/bc", "5.jpg")
+    put(f"{root}/a/e/f", "6.jpg")
+
+    listing = sources(client, f"{root}/a")
+
+    assert listing == {
+        "exists": True,
+        "sources": [
+            {"name": "b", "has_subsources": True, "files": 2},
+            {"name": "bc", "has_subsources": False, "files": 1},
+            {"name": "e", "has_subsources": True, "files": 0},
+        ],
+    }
+    assert sources(client, f"{root}/a/b")["sources"] == [
+        {"name": "c", "has_subsources": True, "files": 1}
+    ]
+
+
+def test_top_level_lists_first_elements_of_sources(client: TestClient, put, root: str):
+    put(root, "1.jpg")
+    put(f"{root}/a", "2.jpg")
+
+    listing = sources(client)
+
+    assert listing["exists"] is True
+    assert {"name": root, "has_subsources": True, "files": 1} in listing["sources"]
+
+
+def test_missing_source_differs_from_a_source_without_subsources(
+    client: TestClient, put, root: str
+):
+    put(f"{root}/a", "1.jpg")
+    put(f"{root}/a_", "2.jpg")
+
+    assert sources(client, f"{root}/a") == {"exists": True, "sources": []}
+    assert sources(client, f"{root}/b") == {"exists": False, "sources": []}
+    # «%» и «_» сравниваются буквально, а «a/» не префикс «a_/».
+    assert sources(client, f"{root}/%")["exists"] is False
+
+
+def test_lock_check_returns_only_locked_files(client: TestClient):
+    locked, free = str(uuid.uuid4()), str(uuid.uuid4())
+    body = new_operation(type="upload", lock_new_files=[locked])
+    assert issue(client, body).status_code == 201
+    assert client.post("/operations", json=body).status_code == 201
+
+    response = client.post("/file-locks/check", json={"file_ids": [locked, free]})
+
+    assert response.status_code == 200
+    assert response.json() == {"locked": [locked]}
+    assert client.post("/file-locks/check", json={"file_ids": []}).json() == {"locked": []}
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/index/sources", {"source": ""}),
+        ("/file-locks/check", {"file_ids": [str(uuid.uuid4()) for _ in range(1001)]}),
+        ("/file-locks/check", {}),
+    ],
+)
+def test_invalid_read_requests_are_rejected(client: TestClient, path: str, body: dict):
+    assert client.post(path, json=body).status_code == 422

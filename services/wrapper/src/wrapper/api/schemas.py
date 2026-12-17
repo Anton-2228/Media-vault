@@ -170,6 +170,20 @@ class LeftoversCleaned(BaseModel):
     temp_directories: int
 
 
+class FileIdsRequest(BaseModel):
+    # Столько же, сколько принимает поиск по индексу.
+    file_ids: list[UUID] = Field(max_length=1000)
+
+
+class LockedFiles(BaseModel):
+    locked: list[UUID]
+
+
+class SourceListingRequest(BaseModel):
+    # Источник, склеенный через «/». Без него — источники верхнего уровня.
+    source: str | None = Field(None, min_length=1)
+
+
 class IndexEntryRequest(IndexEntryDTO):
     added_at: AwareDatetime
     modified_at: AwareDatetime

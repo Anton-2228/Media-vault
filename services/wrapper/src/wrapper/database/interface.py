@@ -17,6 +17,7 @@ from wrapper.database.dto import (
     OperationState,
     OperationType,
     ServiceFields,
+    SourceListing,
     StepDTO,
 )
 
@@ -189,6 +190,15 @@ class Database(ABC):
 
         Чтение: ничего не блокирует, блокировки файлов проверяет вызывающий.
         """
+
+    @abstractmethod
+    async def find_locked(self, file_ids: Collection[UUID]) -> list[UUID]:
+        """Те из `file_ids`, на которых стоит блокировка файла. Чтение: ничего не блокирует."""
+
+    @abstractmethod
+    async def list_sources(self, source: str | None) -> SourceListing:
+        """Источники следующего уровня под `source`, склеенным через «/», а без него — верхнего
+        уровня, по имени. Считается только по индексу, блокировок не учитывает."""
 
     @abstractmethod
     async def complete_operation(

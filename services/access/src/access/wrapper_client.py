@@ -18,6 +18,7 @@ from pydantic import AwareDatetime, BaseModel
 class OperationType(StrEnum):
     UPLOAD = "upload"  # остальные типы добавят шаги, которые их создают
     METADATA_QUERY = "metadata_query"
+    SOURCE_LISTING = "source_listing"
 
 
 class OperationState(StrEnum):
@@ -99,13 +100,30 @@ class IndexEntry(BaseModel):
 
     file_id: UUID
     metadata_path: str
+    sha256: str
     added_at: AwareDatetime
+    modified_at: AwareDatetime
 
 
 class IndexPage(BaseModel):
     entries: list[IndexEntry]
     # Есть ли подходящие записи после последней в странице.
     more: bool
+
+
+class Source(BaseModel):
+    """Источник следующего уровня в списке источников."""
+
+    name: str
+    has_subsources: bool
+    # Файлы непосредственно в источнике, без файлов подисточников.
+    files: int
+
+
+class SourceListing(BaseModel):
+    # Есть ли файлы в переданном источнике или его подисточниках.
+    exists: bool
+    sources: list[Source]
 
 
 class FileName(BaseModel):
@@ -137,6 +155,14 @@ class WrapperUnavailableError(Exception):
 
 class OperationNotFoundError(Exception):
     pass
+
+
+class StorageRefusedError(Exception):
+    """Хранилище отказало в действии, например файла по пути нет. Ничего не изменено."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class WrapperClient(ABC):
@@ -230,8 +256,16 @@ class WrapperClient(ABC):
         """Индексные записи по условиям, страницей в порядке даты добавления, затем id файла."""
 
     @abstractmethod
+    def find_locked(self, file_ids: Collection[UUID]) -> set[UUID]:
+        """Те из `file_ids`, на которых стоит блокировка файла."""
+
+    @abstractmethod
+    def list_sources(self, source: str | None) -> SourceListing:
+        """Источники следующего уровня под `source`, склеенным через «/», без него — верхнего."""
+
+    @abstractmethod
     def read(self, path: str) -> bytes:
-        """Содержимое файла хранилища целиком."""
+        """Содержимое файла хранилища целиком. Файла нет — `StorageRefusedError`."""
 
     @abstractmethod
     def clean_leftovers(self, partial_older_than: float) -> Leftovers:
@@ -268,6 +302,8 @@ class HttpWrapperClient(WrapperClient):
                 Operation.model_validate(operation) if operation else None,
                 Conflicts.model_validate(conflicts) if conflicts else None,
             )
+        if response.status_code == 409 and response.json().get("code") == "storage_refused":
+            raise StorageRefusedError(response.json()["reason"])
         # Остальные ответы, кроме успешных, — ошибка в коде вызывающего: 500 и запись в лог.
         response.raise_for_status()
         return response
@@ -410,6 +446,15 @@ class HttpWrapperClient(WrapperClient):
     def search_index(self, search: IndexSearch) -> IndexPage:
         body = search.model_dump(mode="json", exclude_none=True)
         return IndexPage.model_validate(self._request("POST", "/index/search", body).json())
+
+    def find_locked(self, file_ids: Collection[UUID]) -> set[UUID]:
+        body = {"file_ids": [str(file_id) for file_id in file_ids]}
+        response = self._request("POST", "/file-locks/check", body)
+        return {UUID(file_id) for file_id in response.json()["locked"]}
+
+    def list_sources(self, source: str | None) -> SourceListing:
+        response = self._request("POST", "/index/sources", {"source": source})
+        return SourceListing.model_validate(response.json())
 
     def read(self, path: str) -> bytes:
         return self._request("POST", "/storage/read", {"path": path}).content

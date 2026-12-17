@@ -1,4 +1,5 @@
-"""Индексные записи: изменение индекса и запись шага одной транзакцией (примитив 7), поиск."""
+"""Индексные записи: изменение индекса и запись шага одной транзакцией (примитив 7). Чтения для
+запросов сервиса доступа: поиск, блокировки найденных файлов, список источников."""
 
 import logging
 from uuid import UUID
@@ -6,8 +7,14 @@ from uuid import UUID
 from fastapi import APIRouter, Response, status
 
 from wrapper.api.dependencies import DatabaseDependency
-from wrapper.api.schemas import DeleteIndexEntryRequest, UpsertIndexEntryRequest
-from wrapper.database.dto import HistoryEntryDTO, IndexPage, IndexSearch, StepDTO
+from wrapper.api.schemas import (
+    DeleteIndexEntryRequest,
+    FileIdsRequest,
+    LockedFiles,
+    SourceListingRequest,
+    UpsertIndexEntryRequest,
+)
+from wrapper.database.dto import HistoryEntryDTO, IndexPage, IndexSearch, SourceListing, StepDTO
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -75,3 +82,13 @@ async def delete_index_entry(
 @router.post("/index/search")
 async def search_index(body: IndexSearch, database: DatabaseDependency) -> IndexPage:
     return await database.search_index(body)
+
+
+@router.post("/index/sources")
+async def list_sources(body: SourceListingRequest, database: DatabaseDependency) -> SourceListing:
+    return await database.list_sources(body.source)
+
+
+@router.post("/file-locks/check")
+async def check_locks(body: FileIdsRequest, database: DatabaseDependency) -> LockedFiles:
+    return LockedFiles(locked=await database.find_locked(body.file_ids))

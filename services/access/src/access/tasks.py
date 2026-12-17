@@ -34,8 +34,10 @@ logger = logging.getLogger(__name__)
 QUEUE = "access"
 
 # Изменяющие операции: по крайнему сроку они откатываются. Подмену, изменение метаинформации и
-# удаление добавят шаги 4.1–4.3, сроки операций чтения — шаги 3.1 и 3.2.
+# удаление добавят шаги 4.1–4.3, срок скачивания — шаг 3.2.
 _MUTATING_TYPES = [OperationType.UPLOAD]
+# Чтения, которые выполняются внутри запроса: по крайнему сроку они переводятся в «ошибка».
+_SYNCHRONOUS_READS = [OperationType.METADATA_QUERY, OperationType.SOURCE_LISTING]
 
 # Состояния, в которых сервис доступа ждет только себя (раздел «ОПЕРАЦИИ», таймауты, пункт 4).
 _OWNER_STATES = [
@@ -81,7 +83,7 @@ def create_celery(settings: Settings) -> Celery:
                 "task": "access.delete_expired_operation_ids",
                 "schedule": settings.expired_ids_cleanup_interval,
             },
-            "roll-back-expired": {"task": "access.roll_back_expired", "schedule": every},
+            "handle-expired": {"task": "access.handle_expired", "schedule": every},
             "act-for-lost-results": {"task": "access.act_for_lost_results", "schedule": every},
             "resend-jobs": {"task": "access.resend_jobs", "schedule": every},
             "clean-leftovers": {
@@ -102,15 +104,29 @@ def register_tasks(
         deleted = wrapper.delete_expired_operation_ids()
         logger.info("expired operation ids deleted", extra={"deleted": deleted})
 
-    @app.task(name="access.roll_back_expired", shared=False)
-    def roll_back_expired() -> None:
-        """Изменяющие операции с истекшим крайним сроком в «создана» и «загружается»."""
+    @app.task(name="access.handle_expired", shared=False)
+    def handle_expired() -> None:
+        """Задача крайних сроков: изменяющие операции с истекшим сроком в «создана» и
+        «загружается» откатываются, чтения в «создана» переводятся в «ошибка»."""
         expired = wrapper.select(
             [OperationState.CREATED, OperationState.UPLOADING],
             types=_MUTATING_TYPES,
             deadline_passed=True,
         )
         _each(expired, owner.roll_back)
+
+        def fail(operation: Operation) -> None:
+            # Запрос, который ее вел, оборвался: сервис доступа упал или не смог перевести ее.
+            logger.warning(
+                "read operation expired",
+                extra={"operation_id": operation.id, "client_id": operation.client_id},
+            )
+            wrapper.transition(operation, OperationState.FAILED)
+
+        reads = wrapper.select(
+            [OperationState.CREATED], types=_SYNCHRONOUS_READS, deadline_passed=True
+        )
+        _each(reads, fail)
 
     @app.task(name="access.act_for_lost_results", shared=False)
     def act_for_lost_results() -> None:

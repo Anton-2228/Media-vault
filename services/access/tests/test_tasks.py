@@ -60,7 +60,7 @@ def test_tasks_go_to_the_own_queue_and_are_acknowledged_after_execution(
     schedule = {entry["task"]: entry["schedule"] for entry in app.conf.beat_schedule.values()}
     assert schedule == {
         "access.delete_expired_operation_ids": 15,
-        "access.roll_back_expired": 5,
+        "access.handle_expired": 5,
         "access.act_for_lost_results": 5,
         "access.resend_jobs": 5,
         "access.clean_leftovers": 600,
@@ -117,7 +117,7 @@ def test_upload_expired_in_created_ends_rolled_back_with_name_lock_and_token_rel
     past = datetime.now(UTC) - timedelta(seconds=1)
     wrapper.operations[expired]["deadline"] = past.isoformat()
 
-    run(celery(wrapper, settings, owner), "roll_back_expired")
+    run(celery(wrapper, settings, owner), "handle_expired")
 
     assert wrapper.operations[expired]["state"] == "rolled_back"
     assert wrapper.operations[alive["operation_id"]]["state"] == "created"
@@ -134,7 +134,7 @@ def test_upload_expired_in_uploading_after_a_completed_transfer_gets_a_rollback_
     operation = upload_in(wrapper, "uploading")
     operation["deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
 
-    run(celery(wrapper, settings, owner), "roll_back_expired")
+    run(celery(wrapper, settings, owner), "handle_expired")
 
     assert operation["state"] == "rolling_back"
     assert jobs(producer, settings) == [
@@ -304,3 +304,18 @@ def test_failure_on_one_operation_does_not_stop_the_others(
 
     assert broken["state"] == "processed"
     assert healthy["state"] == "completed"
+
+
+def test_reads_left_in_created_past_the_deadline_end_failed(
+    wrapper: FakeWrapper, settings: Settings, owner: OwnerActions
+):
+    past = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    future = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    query, listing, alive = (upload_in(wrapper, "created") for _ in range(3))
+    query |= {"type": "metadata_query", "deadline": past}
+    listing |= {"type": "source_listing", "deadline": past}
+    alive |= {"type": "metadata_query", "deadline": future}
+
+    run(celery(wrapper, settings, owner), "handle_expired")
+
+    assert (query["state"], listing["state"], alive["state"]) == ("failed", "failed", "created")
