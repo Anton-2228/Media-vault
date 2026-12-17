@@ -167,19 +167,13 @@ class _Job:
         raise StepError("paths keep changing during the move")
 
     def write_json(self, path: str, content: dict[str, Any]) -> None:
-        self._refusal_is_step_error(self._wrapper.write_json, path=path, content=content)
+        self._wrapper.write_json(self.operation.id, path=path, content=content, **self._action())
 
     def delete_file(self, path: str) -> None:
-        self._refusal_is_step_error(self._wrapper.delete_file, path=path)
+        self._wrapper.delete_file(self.operation.id, path=path, **self._action())
 
     def delete_directory(self, path: str) -> None:
-        self._refusal_is_step_error(self._wrapper.delete_directory, path=path)
-
-    def _refusal_is_step_error(self, action: Callable[..., None], **body: Any) -> None:
-        try:
-            action(self.operation.id, **self._action(), **body)
-        except StorageRefusedError as refusal:
-            raise StepError(f"file storage refused: {refusal.reason}") from refusal
+        self._wrapper.delete_directory(self.operation.id, path=path, **self._action())
 
     def set_index_entry(
         self, data: dict[str, Any], entry: dict[str, Any], history: list[dict[str, Any]]
@@ -297,7 +291,8 @@ class JobRunner:
             for step in steps[done:]:
                 job.start_step()
                 step()
-        except StepError as error:
+        except (StepError, StorageRefusedError) as error:
+            # Отказ хранилища по содержанию запроса повтором не лечится: это тоже ошибка шага.
             logger.warning("processing step failed", extra=context | {"error": str(error)})
             return self._finish(job, OperationState.PROCESSING_FAILED, context)
         return self._finish(job, OperationState.PROCESSED, context)
@@ -338,7 +333,7 @@ class JobRunner:
             for step in to_undo:
                 job.start_step()
                 self._undo(job, step.number, step.data)
-        except StepError as error:
+        except (StepError, StorageRefusedError) as error:
             # Операция остается в «откатывается»: сервис доступа повторит откат позже.
             logger.warning("rollback step failed", extra=context | {"error": str(error)})
             job.check_revoked()

@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field
 
 from access import naming
+from access.metadata import text
 from access.metrics import METADATA_DIVERGENCES
 from access.operations import Client, RejectedError
 from access.policy import AccessPolicy
@@ -75,7 +76,12 @@ class Filters(BaseModel):
     source: SourceElements | None = None
     # Тип файла — расширение без точки, без учета регистра.
     extension: (
-        Annotated[str, AfterValidator(lambda value: unicodedata.normalize("NFC", value))] | None
+        Annotated[
+            str,
+            AfterValidator(text),
+            AfterValidator(lambda value: unicodedata.normalize("NFC", value)),
+        ]
+        | None
     ) = None
 
 

@@ -11,9 +11,10 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from uuid import uuid5
 
 from access.kafka import KafkaSendError, Producer
-from access.metrics import JOBS_RESENT, OPERATIONS_STUCK_IN_ROLLBACK
+from access.metrics import JOBS_RESENT, OPERATIONS_PICKED_UP, OPERATIONS_STUCK_IN_ROLLBACK
 from access.settings import Settings
 from access.wrapper_client import (
     Operation,
@@ -109,6 +110,64 @@ class OwnerActions:
             logger.info(
                 "operation moved on concurrently", extra=context | {"reason": refusal.reason}
             )
+
+    def finish_transfer(
+        self, operation: Operation, action: str, result: TransferResult, reason: str | None
+    ) -> None:
+        """Записать результат передачи шагом и вывести операцию из `uploading`. Повтор и
+        одновременный вызов ничего не меняют."""
+        context = {"operation_id": operation.id, "client_id": operation.client_id}
+        try:
+            step = self._record_transfer(operation, action, result, reason)
+            # Записанный шаг — истина: результат из повтора сообщения его не меняет.
+            logger.info("transfer result recorded", extra=context | {"result": step.data["result"]})
+            if step.data["result"] == TransferResult.COMPLETED:
+                self.send_job(self._wrapper.transition(operation, OperationState.PROCESSING))
+            else:
+                self.roll_back(operation)
+        except WrapperRefusedError as refusal:
+            # Операцию вывел одновременный повтор сообщения или периодическая задача.
+            logger.info(
+                "operation left uploading concurrently", extra=context | {"reason": refusal.reason}
+            )
+
+    def finish_lost_transfer(self, operation: Operation) -> bool:
+        """Довести загрузку, результат передачи которой не дошел: обертка сообщает его один раз.
+        Файл появляется во временном хранилище целиком и только при совпавших размере и хеше,
+        поэтому его наличие и есть успешный результат. Ответ — нашелся ли он; без файла передача
+        еще идет или оборвана, и операция не меняется."""
+        if not self._wrapper.file_exists(operation.params["temp_path"]):
+            return False
+        OPERATIONS_PICKED_UP.labels(operation.state).inc()
+        logger.warning(
+            "no transfer result from the wrapper, upload continued by its temporary file",
+            extra={"operation_id": operation.id, "client_id": operation.client_id},
+        )
+        self.finish_transfer(operation, "upload", TransferResult.COMPLETED, None)
+        return True
+
+    def expire(self, operation: Operation) -> None:
+        """Крайний срок «создана» или «загружается» прошел: откат. Загрузка, файл которой принят
+        целиком, не откатывается, а продолжается: сервис-пользователь уже получил успешный ответ."""
+        if operation.state == OperationState.UPLOADING and self.finish_lost_transfer(operation):
+            return
+        self.roll_back(operation)
+
+    def _record_transfer(
+        self, operation: Operation, action: str, result: TransferResult, reason: str | None
+    ) -> Step:
+        steps = self._wrapper.list_steps(operation.id)
+        recorded = next((step for step in steps if step.data.get("type") == TRANSFER_STEP), None)
+        if recorded is not None:
+            return recorded
+        # Id шага выводится из id операции: одновременный повтор получит тот же шаг.
+        return self._wrapper.add_step(
+            operation.id,
+            step_id=uuid5(operation.id, TRANSFER_STEP),
+            number=len(steps) + 1,
+            expected_state=OperationState.UPLOADING,
+            data={"type": TRANSFER_STEP, "action": action, "result": result, "reason": reason},
+        )
 
     def roll_back(self, operation: Operation) -> None:
         """Решение об откате, единое для всех причин: перевод в `rolling_back` и отмена шагов."""
@@ -219,5 +278,6 @@ class OwnerActions:
         return any(_undone_by_worker(step) for step in self._wrapper.list_steps(operation.id))
 
     def _next_attempt(self, resends: int) -> datetime:
-        delay = min(self._resend_delay * 2**resends, self._resend_max_delay)
+        # Степень ограничена: после многочасового сбоя 2**resends не поместилось бы в timedelta.
+        delay = min(self._resend_delay * 2 ** min(resends, 20), self._resend_max_delay)
         return datetime.now(UTC) + delay

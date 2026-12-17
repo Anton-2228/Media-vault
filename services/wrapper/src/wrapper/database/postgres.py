@@ -177,8 +177,9 @@ class PostgresDatabase(Database):
         )
         return consumed is not None
 
-    @staticmethod
+    @classmethod
     async def _occupy(
+        cls,
         session: AsyncSession,
         operation_id: UUID,
         names: set[FileName],
@@ -236,6 +237,8 @@ class PostgresDatabase(Database):
                 )
             )
         }
+        for name in reserved:
+            indexed_names |= await cls._path_conflicts(session, name)
         indexed_files = set(
             await session.scalars(
                 select(IndexEntryModel.file_id).where(
@@ -250,6 +253,41 @@ class PostgresDatabase(Database):
             files_locked=sorted(files - locked),
             files_not_found=sorted((existing_files & locked) - indexed_files),
         )
+
+    @staticmethod
+    async def _path_conflicts(session: AsyncSession, new: FileName) -> set[FileName]:
+        """Файл, с которым новый не уживется в дереве директорий хранилища, или пустое множество.
+
+        Один путь не может быть и файлом, и директорией. Мешает файл на месте директории из
+        источника нового и любой файл в источнике, который совпадает с путем нового или лежит
+        под ним. Так же в `metadata/`, где файл называется «<имя>.json».
+
+        Две одновременные загрузки могут пройти проверку обе: строк друг друга они еще не видят.
+        Тогда одной из них откажет хранилище, и она откатится.
+        """
+        elements = new.source.split("/")
+        above = [("/".join(elements[:i]), elements[i]) for i in range(1, len(elements))]
+        above += [(source, name.removesuffix(".json")) for source, name in above]
+        path = f"{new.source}/{new.name}"
+        conflicts: set[FileName] = set()
+        for model in (IndexEntryModel, NameReservationModel):
+            row = (
+                await session.execute(
+                    select(model.source, model.name)
+                    .where(
+                        or_(
+                            tuple_(model.source, model.name).in_(above),
+                            model.source.in_([path, f"{path}.json"]),
+                            model.source.startswith(f"{path}/", autoescape=True),
+                            model.source.startswith(f"{path}.json/", autoescape=True),
+                        )
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if row is not None:
+                conflicts.add(FileName(source=row.source, name=row.name))
+        return conflicts
 
     async def get_operation(self, operation_id: UUID) -> OperationDTO:
         async with self._transaction() as session:

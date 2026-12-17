@@ -84,8 +84,11 @@ class Gateway:
         check = self.check(token, content)
         if check.status_code != 200:
             return check
+        return self.send(check, content if sent is None else sent)
+
+    def send(self, check: httpx.Response, body: bytes | Iterable[bytes]) -> httpx.Response:
+        """Тело файла в обертку с заголовками из ответа успешной проверки токена."""
         headers = {name: check.headers[name] for name in TRANSFER_HEADERS}
-        body = content if sent is None else sent
         return self._wrapper.put("/transfers/upload", headers=headers, content=body)
 
     def wait_until_final(self, operation_id: str) -> str:

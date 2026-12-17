@@ -118,6 +118,19 @@ def test_failed_rollback_leaves_the_operation_rolling_back(
     assert [message["state"] for _, _, message in producer.messages] == ["rolling_back"]
 
 
+def test_storage_refusal_during_a_rollback_is_a_failed_attempt(
+    wrapper: FakeWrapper, runner: JobRunner, producer: RecordingProducer
+):
+    operation_id = processed_then_rolling_back(wrapper)
+    # Вернуть файл во временное хранилище нельзя: на месте директории операции лежит файл.
+    wrapper.files[f"temp/{operation_id}"] = b"other file"
+
+    assert run(runner, operation_id, "rolling_back") == Outcome.ROLLBACK_FAILED
+    assert wrapper.operations[operation_id]["state"] == "rolling_back"
+    assert wrapper.files[TARGET]
+    assert [message["state"] for _, _, message in producer.messages] == ["rolling_back"]
+
+
 def test_trash_is_cleaned_for_a_completed_operation(
     wrapper: FakeWrapper, runner: JobRunner, producer: RecordingProducer
 ):

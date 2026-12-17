@@ -1,9 +1,8 @@
 import logging
 
 from fastapi import FastAPI, Request, status
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 
 from access.operations import RejectedError
 from access.wrapper_client import OperationNotFoundError, WrapperUnavailableError
@@ -44,7 +43,7 @@ def register_error_handlers(app: FastAPI) -> None:
         return JSONResponse({"code": "storage_unavailable"}, status.HTTP_503_SERVICE_UNAVAILABLE)
 
     @app.exception_handler(RequestValidationError)
-    async def invalid_request(request: Request, error: RequestValidationError) -> Response:
+    async def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:
         # Только место и текст ошибки: значение может оказаться метаинформацией размером в 1 МБ.
         logger.info(
             "request rejected by validation",
@@ -53,4 +52,6 @@ def register_error_handlers(app: FastAPI) -> None:
                 "errors": [{"loc": item["loc"], "msg": item["msg"]} for item in error.errors()],
             },
         )
-        return await request_validation_exception_handler(request, error)
+        # Присланное значение не повторяется: NaN и одиночный суррогат в json-ответ не кодируются.
+        detail = [{key: item[key] for key in ("type", "loc", "msg")} for item in error.errors()]
+        return JSONResponse({"detail": detail}, status.HTTP_422_UNPROCESSABLE_CONTENT)

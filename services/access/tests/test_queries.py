@@ -165,6 +165,20 @@ def test_invalid_filter_is_rejected_without_an_operation(
     assert wrapper.operations == {}
 
 
+@pytest.mark.parametrize("extension", [r"jpg\u0000", r"\ud83d"])
+def test_extension_that_cannot_be_stored_is_rejected_without_an_operation(
+    client: TestClient, wrapper: FakeWrapper, extension: str
+):
+    body = f'{{"filters": {{"extension": "{extension}"}}}}'
+
+    response = client.post(
+        "/metadata-queries", content=body, headers={"Content-Type": "application/json"}
+    )
+
+    assert response.status_code == 422
+    assert wrapper.operations == {}
+
+
 def test_pages_follow_the_cursor_one_operation_each(client: TestClient, wrapper: FakeWrapper):
     files = [
         indexed(wrapper, f"{number}.jpg", f"2026-12-12T1{number}:00:00+00:00")

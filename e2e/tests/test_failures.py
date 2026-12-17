@@ -1,8 +1,10 @@
-"""Сквозные сценарии отказа загрузки (шаг 2.5б): занятое имя, оборванная передача,
-несовпадение хеша, повторное использование токена, истечение ttl токена.
+"""Сквозные сценарии отказа загрузки (шаги 2.5б и 2.6): занятое имя, файл на месте директории
+источника и наоборот, метаинформация, которую нельзя сохранить, оборванная передача, несовпадение
+хеша, повторное использование токена, истечение ttl токена.
 
 После каждого отказа операция в «откачена», и в хранилище и в базе знаний нет ее следов, кроме
-самой операции и ее шагов. При занятом имени операция не создается.
+самой операции и ее шагов. При занятом имени или пути и при негодной метаинформации операция не
+создается.
 """
 
 import time
@@ -89,6 +91,42 @@ def test_name_taken(gateway: Gateway) -> None:
     # Отказ операцию не создал, и выданный id годится для новой попытки.
     retry = gateway.post("/uploads", json=upload_body(operation_id, source, name="другое.jpg"))
     assert retry.status_code == 201, retry.text
+
+
+def test_path_cannot_be_both_a_file_and_a_directory(gateway: Gateway) -> None:
+    source = unique_source()
+    for held_source, held_name, new_source, new_name in (
+        (source, "2024", [*source, "2024"], "фото.jpg"),
+        ([*source, "2025"], "фото.jpg", source, "2025"),
+    ):
+        holder = gateway.issue_id()
+        body = upload_body(holder, held_source, name=held_name)
+        token = gateway.post("/uploads", json=body).json()["upload_token"]
+        assert gateway.upload(token, CONTENT).status_code == 204
+        assert gateway.wait_until_final(holder) == "completed"
+
+        operation_id = gateway.issue_id()
+        refused = gateway.post(
+            "/uploads", json=upload_body(operation_id, new_source, name=new_name)
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["conflicts"]["names_taken"] == [
+            {"source": "/".join(held_source), "name": held_name}
+        ]
+        assert gateway.get(f"/operations/{operation_id}").status_code == 404
+
+
+def test_metadata_that_cannot_be_stored(gateway: Gateway) -> None:
+    """Отказ виден только приславшему: запросы метаинформации остальных работают."""
+    nested: list = []
+    for _ in range(253):
+        nested = [nested]
+    for metadata in ({"comment": "ASCII\0"}, {"a": nested}):
+        operation_id = gateway.issue_id()
+        body = upload_body(operation_id, unique_source(), metadata=metadata)
+        assert gateway.post("/uploads", json=body).status_code == 422
+        assert gateway.get(f"/operations/{operation_id}").status_code == 404
+    assert gateway.post("/metadata-queries", json={"limit": 1}).status_code == 200
 
 
 def test_aborted_transfer(gateway: Gateway, wrapper: Wrapper) -> None:

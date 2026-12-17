@@ -7,16 +7,15 @@
 
 import logging
 from datetime import UTC, datetime, timedelta
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from access.metrics import TOKENS_BAD_SIGNATURE
 from access.operations import RejectedError
-from access.owner import TRANSFER_STEP, OwnerActions, TransferResult
+from access.owner import OwnerActions, TransferResult
 from access.tokens import TokenSigner
 from access.wrapper_client import (
     Operation,
     OperationState,
-    Step,
     WrapperClient,
     WrapperRefusedError,
 )
@@ -86,32 +85,4 @@ class TransfersService:
             logger.warning("stale transfer result", extra=context | {"state": operation.state})
             return
 
-        try:
-            step = self._record_step(operation, action, result, reason)
-            # Записанный шаг — истина: результат из повтора сообщения его не меняет.
-            logger.info("transfer result recorded", extra=context | {"result": step.data["result"]})
-            if step.data["result"] == TransferResult.COMPLETED:
-                self._owner.send_job(self._wrapper.transition(operation, OperationState.PROCESSING))
-            else:
-                self._owner.roll_back(operation)
-        except WrapperRefusedError as refusal:
-            # Операцию вывел одновременный повтор сообщения или периодическая задача.
-            logger.info(
-                "operation left uploading concurrently", extra=context | {"reason": refusal.reason}
-            )
-
-    def _record_step(
-        self, operation: Operation, action: str, result: TransferResult, reason: str | None
-    ) -> Step:
-        steps = self._wrapper.list_steps(operation.id)
-        recorded = next((step for step in steps if step.data.get("type") == TRANSFER_STEP), None)
-        if recorded is not None:
-            return recorded
-        # Id шага выводится из id операции: одновременный повтор получит тот же шаг.
-        return self._wrapper.add_step(
-            operation.id,
-            step_id=uuid5(operation.id, TRANSFER_STEP),
-            number=len(steps) + 1,
-            expected_state=OperationState.UPLOADING,
-            data={"type": TRANSFER_STEP, "action": action, "result": result, "reason": reason},
-        )
+        self._owner.finish_transfer(operation, action, result, reason)

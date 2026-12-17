@@ -180,6 +180,26 @@ def test_different_files_on_both_paths_is_a_step_error(
     assert [message["state"] for _, _, message in producer.messages] == ["processing_failed"]
 
 
+@pytest.mark.parametrize(
+    ("blocker", "done"),
+    [("file_storage/telegram/чат", []), ("metadata/telegram/чат", ["move"])],
+    ids=["file", "json"],
+)
+def test_file_in_place_of_the_source_directory_is_a_step_error_and_is_rolled_back(
+    wrapper: FakeWrapper, runner: JobRunner, producer: RecordingProducer, blocker: str, done: list
+):
+    operation_id = add_upload(wrapper)
+    wrapper.files[blocker] = b"other file"
+
+    assert run(runner, operation_id) == Outcome.PROCESSING_FAILED
+    assert [step["data"]["type"] for step in wrapper.steps[operation_id][1:]] == done
+    assert [message["state"] for _, _, message in producer.messages] == ["processing_failed"]
+
+    wrapper.operations[operation_id]["state"] = "rolling_back"
+    assert run(runner, operation_id, "rolling_back") == Outcome.STEPS_ROLLED_BACK
+    assert wrapper.files == {blocker: b"other file"}
+
+
 def test_both_paths_empty_is_a_lost_file(
     wrapper: FakeWrapper, runner: JobRunner, producer: RecordingProducer
 ):

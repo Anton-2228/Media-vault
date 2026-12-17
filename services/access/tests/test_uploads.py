@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import unicodedata
 import uuid
 from collections.abc import Collection
@@ -19,6 +20,7 @@ from conftest import (
 from fake_wrapper import FakeWrapper
 from fastapi.testclient import TestClient
 
+from access.metadata import MAX_DEPTH
 from access.policy import AccessPolicy
 from access.settings import Settings
 from access.wrapper_client import OperationType
@@ -200,6 +202,68 @@ def test_invalid_upload_is_rejected_before_the_knowledge_base(
 
     assert response.status_code == 422
     assert wrapper.calls("POST", "/operations") == 0
+
+
+def nested(levels: int) -> str:
+    """Json-объект с вложенностью `levels`, сам объект — первый уровень."""
+    return '{"a":' + "[" * (levels - 1) + "]" * (levels - 1) + "}"
+
+
+def create_with_metadata(client: TestClient, metadata: str):
+    """Создание загрузки с метаинформацией, заданной текстом: не любой текст — то, что пришлет
+    json-сериализатор."""
+    body = json.dumps(upload_body(client) | {"metadata": "@"}).replace('"@"', metadata)
+    return client.post("/uploads", content=body, headers={"Content-Type": "application/json"})
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        r'{"comment": "ASCII\u0000"}',
+        r'{"a\u0000": 1}',
+        r'{"caption": "обрезанный эмодзи \ud83d"}',
+        r'{"a": [{"\ud83d": 1}]}',
+        '{"a": NaN}',
+        '{"a": {"b": -Infinity}}',
+        '{"a": [1e999]}',
+        nested(MAX_DEPTH + 1),
+        nested(300),
+    ],
+)
+def test_metadata_that_cannot_be_stored_is_rejected_before_the_knowledge_base(
+    client: TestClient, wrapper: FakeWrapper, metadata: str
+):
+    response = create_with_metadata(client, metadata)
+
+    assert response.status_code == 422
+    [error] = response.json()["detail"]
+    assert error["loc"] == ["body", "metadata"]
+    # Присланное значение в ответе не повторяется: такое в json не закодировать.
+    assert set(error) == {"type", "loc", "msg"}
+    assert wrapper.calls("POST", "/operations") == 0
+
+
+def test_unpaired_surrogate_in_the_name_is_rejected_not_failed(client: TestClient):
+    # ensure_ascii по умолчанию: суррогат уходит экранированным, как его шлет JavaScript.
+    body = json.dumps(upload_body(client, name="фото \ud83d.jpg"))
+
+    response = client.post("/uploads", content=body, headers={"Content-Type": "application/json"})
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "name"]
+
+
+@pytest.mark.parametrize(
+    "metadata", ["{}", r'{"caption": "\ud83d\ude00", "n": [1.5, true, null]}', nested(MAX_DEPTH)]
+)
+def test_storable_metadata_is_accepted_as_sent(
+    client: TestClient, wrapper: FakeWrapper, metadata: str
+):
+    response = create_with_metadata(client, metadata)
+
+    assert response.status_code == 201
+    operation = wrapper.operations[response.json()["operation_id"]]
+    assert operation["params"]["metadata"] == json.loads(metadata)
 
 
 def test_file_larger_than_allowed_is_rejected(

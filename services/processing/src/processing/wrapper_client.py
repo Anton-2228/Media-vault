@@ -64,7 +64,7 @@ class StorageRefusedError(Exception):
     годится. Условие примитива при этом выполнено, ничего не изменено."""
 
     def __init__(self, reason: str) -> None:
-        super().__init__(reason)
+        super().__init__(f"file storage refused: {reason}")
         self.reason = reason
 
 

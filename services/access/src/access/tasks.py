@@ -107,13 +107,14 @@ def register_tasks(
     @app.task(name="access.handle_expired", shared=False)
     def handle_expired() -> None:
         """Задача крайних сроков: изменяющие операции с истекшим сроком в «создана» и
-        «загружается» откатываются, чтения в «создана» переводятся в «ошибка»."""
+        «загружается» откатываются, кроме загрузок с целиком принятым файлом, чтения в «создана»
+        переводятся в «ошибка»."""
         expired = wrapper.select(
             [OperationState.CREATED, OperationState.UPLOADING],
             types=_MUTATING_TYPES,
             deadline_passed=True,
         )
-        _each(expired, owner.roll_back)
+        _each(expired, owner.expire)
 
         def fail(operation: Operation) -> None:
             # Запрос, который ее вел, оборвался: сервис доступа упал или не смог перевести ее.
@@ -130,7 +131,8 @@ def register_tasks(
 
     @app.task(name="access.act_for_lost_results", shared=False)
     def act_for_lost_results() -> None:
-        """Операции, которые ждут действия владельца дольше срока: результат не дошел."""
+        """Операции, которые ждут действия владельца дольше срока: не дошел результат задания из
+        кафки или результат передачи от обертки."""
 
         def act(operation: Operation) -> None:
             OPERATIONS_PICKED_UP.labels(operation.state).inc()
@@ -141,6 +143,10 @@ def register_tasks(
             owner.act(operation)
 
         _each(wrapper.select(_OWNER_STATES, in_state_for=settings.owner_action_delay), act)
+        uploading = wrapper.select(
+            [OperationState.UPLOADING], in_state_for=settings.owner_action_delay
+        )
+        _each(uploading, owner.finish_lost_transfer)
 
     @app.task(name="access.resend_jobs", shared=False)
     def resend_jobs() -> None:

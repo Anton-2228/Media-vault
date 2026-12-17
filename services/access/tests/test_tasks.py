@@ -127,19 +127,101 @@ def test_upload_expired_in_created_ends_rolled_back_with_name_lock_and_token_rel
     assert producer.messages == []
 
 
-def test_upload_expired_in_uploading_after_a_completed_transfer_gets_a_rollback_job(
+def uploading(wrapper: FakeWrapper, *, received: bool, in_state_for: float = 0) -> dict:
+    """Загрузка в «загружается», о результате передачи которой обертка не сообщила. `received` —
+    файл принят целиком и лежит во временном хранилище."""
+    operation = upload_in(wrapper, "uploading", in_state_for=in_state_for)
+    operation["deadline"] = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    wrapper.steps[operation["id"]] = []
+    if received:
+        wrapper.files[operation["params"]["temp_path"]] = b"jpg"
+    return operation
+
+
+def test_received_upload_is_continued_when_the_transfer_result_did_not_arrive(
     wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
 ):
-    # Шаг результата записан, а перевод не состоялся: файл лежит во временном хранилище.
-    operation = upload_in(wrapper, "uploading")
+    waited = settings.owner_action_delay + 1
+    lost = uploading(wrapper, received=True, in_state_for=waited)
+    recent = uploading(wrapper, received=True)
+    in_transfer = uploading(wrapper, received=False, in_state_for=waited)
+    app = celery(wrapper, settings, owner)
+    picked_up = OPERATIONS_PICKED_UP.labels("uploading")._value.get()
+
+    run(app, "act_for_lost_results")
+    run(app, "act_for_lost_results")
+
+    assert [lost["state"], recent["state"], in_transfer["state"]] == [
+        "processing",
+        "uploading",
+        "uploading",
+    ]
+    [step] = wrapper.steps[lost["id"]]
+    assert step["data"] == {
+        "type": "transfer_result",
+        "action": "upload",
+        "result": "completed",
+        "reason": None,
+    }
+    assert jobs(producer, settings) == [
+        {"format_version": 1, "operation_id": lost["id"], "state": "processing"}
+    ]
+    assert OPERATIONS_PICKED_UP.labels("uploading")._value.get() == picked_up + 1
+
+
+def test_late_transfer_result_after_the_periodic_task_changes_nothing(
+    client: TestClient,
+    wrapper: FakeWrapper,
+    producer: RecordingProducer,
+    settings: Settings,
+    owner: OwnerActions,
+):
+    operation = uploading(wrapper, received=True, in_state_for=settings.owner_action_delay + 1)
+    run(celery(wrapper, settings, owner), "act_for_lost_results")
+
+    late = {"action": "upload", "result": "completed"}
+    response = client.post(f"/transfers/{operation['id']}/result", json=late)
+
+    assert response.status_code == 204
+    assert operation["state"] == "processing"
+    assert len(wrapper.steps[operation["id"]]) == len(jobs(producer, settings)) == 1
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["no_step", "step_recorded"])
+def test_upload_expired_in_uploading_is_continued_if_its_file_is_received(
+    wrapper: FakeWrapper,
+    producer: RecordingProducer,
+    settings: Settings,
+    owner: OwnerActions,
+    recorded: bool,
+):
+    operation = uploading(wrapper, received=True)
+    operation["deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    if recorded:
+        # Сервис упал между записью шага результата и переводом.
+        data = {"type": "transfer_result", "result": "completed"}
+        wrapper.steps[operation["id"]] = [{"id": str(uuid.uuid4()), "number": 1, "data": data}]
+
+    run(celery(wrapper, settings, owner), "handle_expired")
+
+    assert operation["state"] == "processing"
+    assert len(wrapper.steps[operation["id"]]) == 1
+    assert jobs(producer, settings) == [
+        {"format_version": 1, "operation_id": operation["id"], "state": "processing"}
+    ]
+
+
+def test_upload_expired_in_uploading_without_its_file_is_rolled_back(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    operation = uploading(wrapper, received=False)
     operation["deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
 
     run(celery(wrapper, settings, owner), "handle_expired")
 
-    assert operation["state"] == "rolling_back"
-    assert jobs(producer, settings) == [
-        {"format_version": 1, "operation_id": operation["id"], "state": "rolling_back"}
-    ]
+    assert operation["state"] == "rolled_back"
+    assert wrapper.reservations == {} and wrapper.locks == {}
+    assert producer.messages == []
 
 
 def test_owner_action_is_taken_by_the_periodic_task_when_the_result_did_not_arrive(
@@ -202,6 +284,21 @@ def test_job_without_a_result_is_resent_with_a_growing_interval_up_to_the_maximu
     assert fresh["resends"] == 0
     assert JOBS_RESENT.labels("processing")._value.get() == resent + 7
     assert JOBS_STUCK._value.get() == 1
+
+
+def test_job_is_resent_after_an_outage_of_any_length(
+    wrapper: FakeWrapper, producer: RecordingProducer, settings: Settings, owner: OwnerActions
+):
+    operation = upload_in(wrapper, "processing", in_state_for=settings.job_result_timeout + 1)
+    # Столько повторов набирается за неделю недоступности хранилища.
+    operation["resends"] = 1000
+
+    run(celery(wrapper, settings, owner), "resend_jobs")
+
+    assert len(jobs(producer, settings)) == 1
+    assert operation["resends"] == 1001
+    next_attempt = datetime.fromisoformat(operation["next_attempt_at"]) - datetime.now(UTC)
+    assert next_attempt <= timedelta(seconds=settings.resend_max_delay)
 
 
 def test_rollback_attempts_stopped_by_unavailable_storage_are_not_counted(

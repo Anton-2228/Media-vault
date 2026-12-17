@@ -131,6 +131,66 @@ def test_upload_of_a_name_already_in_the_index_is_refused(client: TestClient, in
     assert refusal(response)["conflicts"]["names_taken"] == [name]
 
 
+# Имя нового файла и имя, которое с ним не уживется в дереве директорий. `{root}` — случайное.
+PATH_CONFLICTS = {
+    "file in place of the source": (("{root}/2024", "x.jpg"), ("{root}", "2024")),
+    "file in place of a parent of the source": (("{root}/2024/05/01", "x.jpg"), ("{root}", "2024")),
+    "source in place of the file": (("{root}", "2024"), ("{root}/2024", "x.jpg")),
+    "subsource in place of the file": (("{root}", "2024"), ("{root}/2024/05", "x.jpg")),
+    "json in place of the source": (("{root}/a.json", "b"), ("{root}", "a")),
+    "source in place of the json": (("{root}", "a"), ("{root}/a.json", "b")),
+    "subsource in place of the json": (("{root}", "a"), ("{root}/a.json/c", "b")),
+}
+
+
+@pytest.mark.parametrize("holder", ["index", "reservation"])
+@pytest.mark.parametrize(("new", "taken"), PATH_CONFLICTS.values(), ids=PATH_CONFLICTS)
+def test_path_that_would_be_both_a_file_and_a_directory_is_refused(
+    client: TestClient, indexed, new: tuple, taken: tuple, holder: str
+):
+    root = str(uuid.uuid4())
+    new, taken = (
+        {"source": source.format(root=root), "name": name} for source, name in (new, taken)
+    )
+    if holder == "index":
+        indexed(taken)
+    else:
+        assert issue_and_create(client, upload(taken)).status_code == 201
+    body = upload(new)
+
+    response = issue_and_create(client, body)
+
+    assert refusal(response)["conflicts"] == {
+        "names_taken": [taken],
+        "files_locked": [],
+        "files_not_found": [],
+    }
+    # Ничего не создано, и выданный id годится для другого имени.
+    assert create(client, body | {"reserve_names": [new_name()]}).status_code == 201
+
+
+def test_similar_paths_do_not_conflict(client: TestClient, indexed):
+    root = str(uuid.uuid4())
+    for source, name in [
+        (root, "2024"),
+        (f"{root}/2024b", "x.jpg"),
+        (f"{root}/aXb", "x.jpg"),
+        (f"{root}/a.json2", "x.jpg"),
+    ]:
+        indexed({"source": source, "name": name})
+
+    for source, name in [
+        (root, "2024.jpg"),
+        (root, "x.jpg"),
+        (f"{root}/2024c", "2024"),
+        # «_» — обычный символ, а не образец LIKE.
+        (root, "a_b"),
+        (root, "a"),
+    ]:
+        created = issue_and_create(client, upload({"source": source, "name": name}))
+        assert created.status_code == 201, (source, name, created.json())
+
+
 @pytest.mark.parametrize("_", ATTEMPTS)
 def test_of_two_concurrent_operations_locking_one_file_one_is_created(
     client: TestClient, indexed, _

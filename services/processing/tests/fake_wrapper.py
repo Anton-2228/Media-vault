@@ -127,6 +127,8 @@ class FakeWrapper:
                 if body["target"] in self.files:
                     return _storage_refused("path_exists")
                 self.files[body["target"]] = self.files.pop(body["source"])
+            case "write-json" if self._through_a_file(body["path"]):
+                return _storage_refused("invalid_path")
             case "write-json":
                 # Как у обертки: отступ в два пробела, не-ASCII без экранирования.
                 content = json.dumps(body["content"], ensure_ascii=False, indent=2)
@@ -155,7 +157,13 @@ class FakeWrapper:
         self.history[entry["file_id"]] = body["history"]
         return self._append(operation_id, body["step"])
 
+    def _through_a_file(self, path: str) -> bool:
+        """Путь проходит через файл, как через директорию: хранилище отказывает в любом вызове."""
+        return any(path.startswith(f"{file}/") for file in self.files)
+
     def _file_info(self, body: dict) -> httpx.Response:
+        if self._through_a_file(body["path"]):
+            return _storage_refused("invalid_path")
         content = self.files.get(body["path"])
         if content is None:
             return httpx.Response(200, json={"exists": False, "size": None, "sha256": None})

@@ -268,6 +268,10 @@ class WrapperClient(ABC):
         """Содержимое файла хранилища целиком. Файла нет — `StorageRefusedError`."""
 
     @abstractmethod
+    def file_exists(self, path: str) -> bool:
+        """Есть ли файл в хранилище."""
+
+    @abstractmethod
     def clean_leftovers(self, partial_older_than: float) -> Leftovers:
         """Примитив 11: удалить недописанные файлы, не менявшиеся дольше `partial_older_than`
         секунд, и временные файлы операций в `completed` и `rolled_back`."""
@@ -458,6 +462,9 @@ class HttpWrapperClient(WrapperClient):
 
     def read(self, path: str) -> bytes:
         return self._request("POST", "/storage/read", {"path": path}).content
+
+    def file_exists(self, path: str) -> bool:
+        return self._request("POST", "/storage/file-info", {"path": path}).json()["exists"]
 
     def clean_leftovers(self, partial_older_than: float) -> Leftovers:
         body = {"partial_older_than": partial_older_than}

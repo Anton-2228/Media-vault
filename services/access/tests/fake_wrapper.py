@@ -89,6 +89,8 @@ class FakeWrapper:
                 sources = self.listings.get(body["source"])
                 listing = {"exists": sources is not None, "sources": sources or []}
                 return httpx.Response(200, json=listing)
+            case "POST", ["storage", "file-info"]:
+                return httpx.Response(200, json={"exists": body["path"] in self.files})
             case "POST", ["storage", "read"]:
                 self.read_hooks.get(body["path"], lambda: None)()
                 if body["path"] in self.unreadable:

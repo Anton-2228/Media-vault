@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 from access import naming
+from access.metadata import storable
 from access.policy import AccessPolicy
 from access.tokens import TokenSigner
 from access.wrapper_client import (
@@ -49,8 +50,9 @@ class UploadRequest(BaseModel):
     keep_name: bool
     size: int = Field(ge=0)
     sha256: Annotated[str, Field(pattern="^[0-9a-fA-F]{64}$"), AfterValidator(str.lower)]
-    # Становится пространством сервиса-пользователя в разделе custom. Массив или скаляр — 422.
-    metadata: dict[str, Any] = {}
+    # Становится пространством сервиса-пользователя в разделе custom. Массив, скаляр и значения,
+    # которые нельзя сохранить без потерь, — 422.
+    metadata: Annotated[dict[str, Any], AfterValidator(storable)] = {}
 
     @model_validator(mode="after")
     def fits_storage_path(self) -> Self:

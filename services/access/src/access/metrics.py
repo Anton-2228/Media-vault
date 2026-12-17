@@ -22,7 +22,7 @@ METADATA_DIVERGENCES = Counter(
 # у остальных они устаревают, поэтому в запросах брать max. Пересмотреть на шаге 7.3.
 OPERATIONS_PICKED_UP = Counter(
     "operations_picked_up",
-    "Operations the periodic task acted on because no result came from Kafka.",
+    "Operations the periodic task acted on because no job or transfer result came.",
     ["state"],
 )
 JOBS_RESENT = Counter("jobs_resent", "Jobs sent to the processing service again.", ["state"])

@@ -115,6 +115,8 @@ class IndexEntryModel(Base):
     __table_args__ = (
         UniqueConstraint("source", "name"),
         Index("ix_metadata_index_added_at_file_id", "added_at", "file_id"),
+        # Поиск по префиксу источника: LIKE берет индекс только с этим классом операторов.
+        Index("ix_metadata_index_source", "source", postgresql_ops={"source": "text_pattern_ops"}),
     )
 
     file_id: Mapped[UUID] = mapped_column(primary_key=True)
