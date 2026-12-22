@@ -88,14 +88,37 @@ class AddStepRequest(BaseModel):
     data: dict[str, Any] = {}
 
 
+class BoundToken(BaseModel):
+    token: str = Field(min_length=1)
+    # Файл, который токен позволяет скачать. У токена загрузки файла нет.
+    file_id: UUID | None = None
+
+
 class ReplaceTokensRequest(BaseModel):
-    tokens: list[Annotated[str, Field(min_length=1)]]
+    # Строка — токен без файла, то же, что объект без `file_id`.
+    tokens: list[Annotated[str, Field(min_length=1)] | BoundToken]
+
+    def files(self) -> dict[str, UUID | None]:
+        """Токен и файл, к которому он привязан."""
+        bound = [BoundToken(token=t) if isinstance(t, str) else t for t in self.tokens]
+        return {item.token: item.file_id for item in bound}
+
+
+# Предел одновременных передач сервиса-пользователя задает сервис доступа к файлам.
+TransferLimit = Annotated[int, Field(ge=1)]
 
 
 class StartUploadRequest(BaseModel):
     token: str = Field(min_length=1)
     # Крайний срок состояния `uploading`: его считает сервис доступа к файлам.
     deadline: AwareDatetime
+    # Без предела одновременные передачи не считаются.
+    limit: TransferLimit | None = None
+
+
+class StartDownloadRequest(BaseModel):
+    token: str = Field(min_length=1)
+    limit: TransferLimit
 
 
 class UploadHeaders(BaseModel):

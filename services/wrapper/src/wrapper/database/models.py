@@ -105,6 +105,11 @@ class TokenModel(Base):
 
     token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
     operation_id: Mapped[UUID] = mapped_column(ForeignKey("operations.id"))
+    # Файл, который токен позволяет скачать. У токена загрузки файла нет.
+    file_id: Mapped[UUID | None]
+    # Момент расхода токена скачивания. Израсходованный токен — идущая передача: строку удаляет
+    # конец передачи или завершение операции.
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class IndexEntryModel(Base):

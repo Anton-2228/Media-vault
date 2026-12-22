@@ -6,6 +6,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from sqlalchemy import NullPool, create_engine, text
 from testcontainers.community.postgres import PostgresContainer
 
 from wrapper.access_client import AbortReason, TransferAction, TransferReporter, TransferResult
@@ -121,3 +122,29 @@ def operation(client: TestClient) -> dict:
     response = client.post("/operations", json=body)
     assert response.status_code == 201
     return response.json()
+
+
+def new_name() -> dict:
+    return {"source": f"telegram/{uuid.uuid4()}", "name": "photo.jpg"}
+
+
+@pytest.fixture
+def indexed(database_url: str):
+    """Добавляет индексную запись напрямую: примитиву 7 нужна операция, которая ее запишет."""
+    engine = create_engine(database_url, poolclass=NullPool)
+
+    def add(name: dict | None = None) -> tuple[str, dict]:
+        file_id, name = str(uuid.uuid4()), name or new_name()
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO metadata_index VALUES (:file_id, :source, :name, 'jpg', "
+                    "'file_storage/' || :source || '/' || :name, 'metadata/x.json', 1, 'hash', "
+                    ":client, :client, now(), now())"
+                ),
+                {"file_id": file_id, "client": str(uuid.uuid4())} | name,
+            )
+        return file_id, name
+
+    yield add
+    engine.dispose()

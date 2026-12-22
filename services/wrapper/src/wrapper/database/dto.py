@@ -142,6 +142,17 @@ class TokenDTO(BaseModel):
 
     token_hash: str
     operation_id: UUID
+    file_id: UUID | None
+    used_at: datetime | None
+
+
+class DownloadStart(BaseModel):
+    """Израсходованный токен скачивания: операция и файл, который по нему отдается."""
+
+    operation: OperationDTO
+    file_id: UUID
+    # Путь файла в хранилище из индексной записи.
+    file_path: str
 
 
 class IndexEntryDTO(BaseModel):

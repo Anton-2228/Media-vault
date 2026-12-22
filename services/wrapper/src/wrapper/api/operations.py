@@ -11,10 +11,12 @@ from wrapper.api.schemas import (
     IssueIdRequest,
     ReplaceTokensRequest,
     ServiceFieldsRequest,
+    StartDownloadRequest,
     StartUploadRequest,
     TransitionRequest,
 )
 from wrapper.database.dto import (
+    DownloadStart,
     IssuedIdDTO,
     OperationBatch,
     OperationDTO,
@@ -166,7 +168,7 @@ def _log_finish(operation: OperationDTO, from_state: str) -> None:
 async def replace_tokens(
     operation_id: UUID, body: ReplaceTokensRequest, database: DatabaseDependency
 ) -> None:
-    await database.replace_tokens(operation_id, body.tokens)
+    await database.replace_tokens(operation_id, body.files())
     # Сами токены в лог не попадают.
     logger.info(
         "one-time tokens replaced", extra={"operation_id": operation_id, "count": len(body.tokens)}
@@ -175,7 +177,7 @@ async def replace_tokens(
 
 @router.post("/tokens/start-upload")
 async def start_upload(body: StartUploadRequest, database: DatabaseDependency) -> OperationDTO:
-    operation = await database.start_upload(body.token, deadline=body.deadline)
+    operation = await database.start_upload(body.token, deadline=body.deadline, limit=body.limit)
     logger.info(
         "upload token used, operation state changed",
         extra={
@@ -186,6 +188,20 @@ async def start_upload(body: StartUploadRequest, database: DatabaseDependency) -
         },
     )
     return operation
+
+
+@router.post("/tokens/start-download")
+async def start_download(body: StartDownloadRequest, database: DatabaseDependency) -> DownloadStart:
+    started = await database.start_download(body.token, limit=body.limit)
+    logger.info(
+        "download token used",
+        extra={
+            "operation_id": started.operation.id,
+            "client_id": started.operation.client_id,
+            "file_id": started.file_id,
+        },
+    )
+    return started
 
 
 @router.get("/operations/{operation_id}/steps")

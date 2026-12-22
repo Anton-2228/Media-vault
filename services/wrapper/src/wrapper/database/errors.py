@@ -16,6 +16,9 @@ class RefusalReason(StrEnum):
     NAME_TAKEN = "name_taken"
     TOKEN_NOT_FOUND = "token_not_found"
     TOKEN_EXPIRED = "token_expired"
+    FILE_NOT_FOUND = "file_not_found"
+    FILE_LOCKED = "file_locked"
+    TRANSFER_LIMIT_REACHED = "transfer_limit_reached"
 
 
 class DatabaseUnavailableError(Exception):

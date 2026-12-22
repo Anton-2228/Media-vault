@@ -34,7 +34,11 @@ ID = uuid.uuid4()
             {"source": "a/b", "name": "x.jpg", "operation_id": ID},
         ),
         (FileLockMapper, FileLockModel, {"file_id": ID, "operation_id": ID}),
-        (TokenMapper, TokenModel, {"token_hash": "0" * 64, "operation_id": ID}),
+        (
+            TokenMapper,
+            TokenModel,
+            {"token_hash": "0" * 64, "operation_id": ID, "file_id": ID, "used_at": NOW},
+        ),
         (
             IndexEntryMapper,
             IndexEntryModel,

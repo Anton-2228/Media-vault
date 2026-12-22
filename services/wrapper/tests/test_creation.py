@@ -1,10 +1,9 @@
 import uuid
 
 import pytest
-from conftest import issue, new_operation, walk
+from conftest import issue, new_name, new_operation, walk
 from fastapi.testclient import TestClient
 from race import ATTEMPTS, race
-from sqlalchemy import NullPool, create_engine, text
 
 
 def upload(name: dict | None = None, **overrides) -> dict:
@@ -17,10 +16,6 @@ def upload(name: dict | None = None, **overrides) -> dict:
     return new_operation(**defaults | overrides)
 
 
-def new_name() -> dict:
-    return {"source": f"telegram/{uuid.uuid4()}", "name": "photo.jpg"}
-
-
 def create(client: TestClient, body: dict):
     return client.post("/operations", json=body)
 
@@ -28,28 +23,6 @@ def create(client: TestClient, body: dict):
 def issue_and_create(client: TestClient, body: dict):
     assert issue(client, body).status_code == 201
     return create(client, body)
-
-
-@pytest.fixture
-def indexed(database_url: str):
-    """Добавляет индексную запись напрямую: примитиву 7 нужна операция, которая ее запишет."""
-    engine = create_engine(database_url, poolclass=NullPool)
-
-    def add(name: dict | None = None) -> tuple[str, dict]:
-        file_id, name = str(uuid.uuid4()), name or new_name()
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "INSERT INTO metadata_index VALUES (:file_id, :source, :name, 'jpg', "
-                    "'file_storage/x', 'metadata/x.json', 1, 'hash', :client, :client, "
-                    "now(), now())"
-                ),
-                {"file_id": file_id, "client": str(uuid.uuid4())} | name,
-            )
-        return file_id, name
-
-    yield add
-    engine.dispose()
 
 
 def refusal(response) -> dict:

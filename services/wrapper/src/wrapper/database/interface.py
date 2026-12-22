@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from wrapper.database.dto import (
+    DownloadStart,
     FileName,
     HistoryEntryDTO,
     IndexEntryDTO,
@@ -125,18 +126,41 @@ class Database(ABC):
         """
 
     @abstractmethod
-    async def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
-        """Примитив 9: аннулировать токены операции и записать `tokens`, если она в `created`."""
+    async def replace_tokens(self, operation_id: UUID, tokens: Mapping[str, UUID | None]) -> None:
+        """Примитив 9: аннулировать токены операции и записать `tokens`, если она в `created`.
+
+        `tokens` — токен и файл, который он позволяет скачать; у токена загрузки файла нет.
+        """
 
     @abstractmethod
-    async def start_upload(self, token: str, *, deadline: datetime) -> OperationDTO:
+    async def start_upload(
+        self, token: str, *, deadline: datetime, limit: int | None = None
+    ) -> OperationDTO:
         """Примитив 4: проверить токен и перевести его операцию из `created` в `uploading`.
 
         Тем же действием записывает `deadline` — крайний срок `uploading` — и удаляет токен:
         из двух одновременных проверок одного токена проходит одна. Неизвестный токен, в том
         числе уже использованный или замененный, получает отказ `token_not_found`. Токен, крайний
         срок операции которого (ttl токена) прошел по часам базы, — отказ `token_expired`.
+        С `limit` тем же действием проверяется предел одновременных передач сервиса-пользователя:
+        если с этой передачей их больше, отказ `transfer_limit_reached`.
         """
+
+    @abstractmethod
+    async def start_download(self, token: str, *, limit: int) -> DownloadStart:
+        """Примитив 12: израсходовать токен скачивания. Операция остается в `created`.
+
+        Отказы, при которых токен не расходуется: `token_not_found` — токена скачивания нет или
+        он уже израсходован; `state_mismatch` — операция не в `created`; `token_expired` — как у
+        примитива 4; `file_not_found` — файла токена нет в индексе; `file_locked` — на файле
+        блокировка; `transfer_limit_reached` — с этой передачей у сервиса-пользователя больше
+        `limit` одновременных передач. Из двух одновременных расходов одного токена проходит один.
+        """
+
+    @abstractmethod
+    async def finish_download(self, operation_id: UUID, file_id: UUID) -> None:
+        """Отметить конец передачи файла операции скачивания: она больше не идет и не занимает
+        место в пределе одновременных передач. Повтор ничего не меняет."""
 
     @abstractmethod
     async def check_file_action(
@@ -206,7 +230,8 @@ class Database(ABC):
     async def complete_operation(
         self, operation_id: UUID, *, expected_state: OperationState, expected_version: int
     ) -> OperationDTO:
-        """Примитив 5: перевод в `completed` и снятие резервирований и блокировок операции."""
+        """Примитив 5: перевод в `completed`, снятие резервирований и блокировок операции и
+        аннулирование ее оставшихся токенов (они остаются только у скачивания)."""
 
     @abstractmethod
     async def roll_back_operation(

@@ -1,5 +1,5 @@
 import hashlib
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from wrapper.database.dto import (
     ClientRole,
     CreationConflicts,
+    DownloadStart,
     FileName,
     HistoryEntryDTO,
     IndexEntryDTO,
@@ -470,10 +471,9 @@ class PostgresDatabase(Database):
             operation = await self._compare_and_set(
                 session, operation_id, expected_state, expected_version, new_state
             )
-            released = [NameReservationModel, FileLockModel]
-            if new_state == OperationState.ROLLED_BACK:
-                released.append(TokenModel)  # примитив 6 еще и аннулирует токены
-            for model in released:
+            # Токены аннулируют и откат, и завершение: к завершению они остаются только у
+            # скачивания, в том числе израсходованные, по которым передача еще идет.
+            for model in (NameReservationModel, FileLockModel, TokenModel):
                 await session.execute(delete(model).where(model.operation_id == operation_id))
             return operation
 
@@ -535,7 +535,7 @@ class PostgresDatabase(Database):
             operation = await self._lock(session, operation_id)
             return await self._add_step(session, operation, step_id, number, expected_state, data)
 
-    async def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
+    async def replace_tokens(self, operation_id: UUID, tokens: Mapping[str, UUID | None]) -> None:
         async with self._transaction() as session:
             # Блокировка строки операции: замена не разминется ни с проверкой токена, ни с
             # переводом состояния. Строки берутся в том же порядке, что и в start_upload.
@@ -547,13 +547,19 @@ class PostgresDatabase(Database):
                 await session.execute(
                     insert(TokenModel).values(
                         [
-                            {"token_hash": _token_hash(token), "operation_id": operation_id}
-                            for token in set(tokens)
+                            {
+                                "token_hash": _token_hash(token),
+                                "operation_id": operation_id,
+                                "file_id": file_id,
+                            }
+                            for token, file_id in tokens.items()
                         ]
                     )
                 )
 
-    async def start_upload(self, token: str, *, deadline: datetime) -> OperationDTO:
+    async def start_upload(
+        self, token: str, *, deadline: datetime, limit: int | None = None
+    ) -> OperationDTO:
         token_hash = _token_hash(token)
         async with self._transaction() as session:
             operation_id = await session.scalar(
@@ -561,13 +567,7 @@ class PostgresDatabase(Database):
             )
             if operation_id is None:
                 raise PrimitiveRefusedError(None, RefusalReason.TOKEN_NOT_FOUND, None)
-            # Сначала строка операции, потом строка токена: тот же порядок, что в replace_tokens
-            # и при откате, поэтому взаимной блокировки нет.
-            locked = await self._lock(session, operation_id)
-            # ttl токена — крайний срок `created`: просроченный токен не действует и тогда, когда
-            # периодическая задача сервиса доступа еще не откатила операцию.
-            if locked.deadline <= await session.scalar(select(func.now())):
-                raise PrimitiveRefusedError(operation_id, RefusalReason.TOKEN_EXPIRED, locked)
+            locked = await self._lock_for_token(session, operation_id)
             operation = await self._compare_and_set(
                 session,
                 operation_id,
@@ -585,7 +585,101 @@ class PostgresDatabase(Database):
             )
             if used is None:
                 raise PrimitiveRefusedError(None, RefusalReason.TOKEN_NOT_FOUND, None)
+            if limit is not None:
+                await self._check_transfer_limit(session, locked, limit)
             return operation
+
+    async def start_download(self, token: str, *, limit: int) -> DownloadStart:
+        token_hash = _token_hash(token)
+        unused = (TokenModel.token_hash == token_hash, TokenModel.used_at.is_(None))
+        async with self._transaction() as session:
+            found = (
+                await session.execute(
+                    select(TokenModel.operation_id, TokenModel.file_id).where(
+                        *unused, TokenModel.file_id.is_not(None)
+                    )
+                )
+            ).first()
+            if found is None:
+                raise PrimitiveRefusedError(None, RefusalReason.TOKEN_NOT_FOUND, None)
+            operation = await self._lock_for_token(session, found.operation_id)
+            if operation.state != OperationState.CREATED:
+                raise PrimitiveRefusedError(operation.id, RefusalReason.STATE_MISMATCH, operation)
+            file_path = await session.scalar(
+                select(IndexEntryModel.file_path).where(IndexEntryModel.file_id == found.file_id)
+            )
+            if file_path is None:
+                raise PrimitiveRefusedError(operation.id, RefusalReason.FILE_NOT_FOUND, operation)
+            if await session.get(FileLockModel, found.file_id) is not None:
+                raise PrimitiveRefusedError(operation.id, RefusalReason.FILE_LOCKED, operation)
+            # Тот же токен мог израсходовать одновременный вызов, пока этот ждал строку операции.
+            used = await session.scalar(
+                update(TokenModel)
+                .where(*unused)
+                .values(used_at=func.now())
+                .returning(TokenModel.token_hash)
+            )
+            if used is None:
+                raise PrimitiveRefusedError(None, RefusalReason.TOKEN_NOT_FOUND, None)
+            await self._check_transfer_limit(session, operation, limit)
+            return DownloadStart(operation=operation, file_id=found.file_id, file_path=file_path)
+
+    async def finish_download(self, operation_id: UUID, file_id: UUID) -> None:
+        statement = delete(TokenModel).where(
+            TokenModel.operation_id == operation_id,
+            TokenModel.file_id == file_id,
+            TokenModel.used_at.is_not(None),
+        )
+        async with self._transaction() as session:
+            await session.execute(statement)
+
+    async def _lock_for_token(self, session: AsyncSession, operation_id: UUID) -> OperationDTO:
+        """Заблокировать строку операции токена и отказать, если ttl токена прошел.
+
+        Сначала строка операции, потом строка токена: тот же порядок, что в замене токенов и
+        при откате, поэтому взаимной блокировки нет. ttl токена — крайний срок `created`:
+        просроченный токен не действует и тогда, когда операцию еще не вывели из `created`.
+        """
+        locked = await self._lock(session, operation_id)
+        if locked.deadline <= await session.scalar(select(func.now())):
+            raise PrimitiveRefusedError(operation_id, RefusalReason.TOKEN_EXPIRED, locked)
+        return locked
+
+    @staticmethod
+    async def _check_transfer_limit(
+        session: AsyncSession, operation: OperationDTO, limit: int
+    ) -> None:
+        """Отказать, если вместе с передачей, занятой в этой транзакции, у сервиса-пользователя
+        идет больше `limit` передач. Отказ откатывает и занятие.
+
+        Идут загрузки — операции в `uploading` — и скачивания — израсходованные токены.
+        Блокировка на сервис-пользователя держится до конца транзакции: одновременные проверки
+        идут по очереди, и каждая считает уже закоммиченные передачи предыдущих.
+        """
+        client_id = operation.client_id
+        # Совпадение ключей у двух сервисов-пользователей только ставит их проверки в очередь.
+        key = int.from_bytes(client_id.bytes[:8], signed=True)
+        await session.execute(select(func.pg_advisory_xact_lock(key)))
+        uploads = (
+            select(func.count())
+            .select_from(OperationModel)
+            .where(
+                OperationModel.client_id == client_id,
+                OperationModel.state == OperationState.UPLOADING,
+            )
+            .scalar_subquery()
+        )
+        downloads = (
+            select(func.count())
+            .select_from(TokenModel)
+            .join(OperationModel)
+            .where(OperationModel.client_id == client_id, TokenModel.used_at.is_not(None))
+            .scalar_subquery()
+        )
+        if await session.scalar(select(uploads + downloads)) > limit:
+            raise PrimitiveRefusedError(
+                operation.id, RefusalReason.TRANSFER_LIMIT_REACHED, operation
+            )
 
     async def check_file_action(
         self, operation_id: UUID, *, expected_state: OperationState, step_number: int | None
