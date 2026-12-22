@@ -58,8 +58,10 @@ def create_app(
         wrapper,
         signer,
         policy,
+        owner,
         issued_id_ttl=timedelta(seconds=settings.issued_id_ttl),
         upload_token_ttl=timedelta(seconds=settings.upload_token_ttl),
+        instant_deadline=timedelta(seconds=settings.instant_deadline),
         max_file_size=settings.max_file_size,
     )
     app.state.queries = ReadQueries(

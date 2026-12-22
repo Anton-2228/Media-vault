@@ -13,7 +13,8 @@ from uuid import UUID, uuid4
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 from access import naming
-from access.metadata import storable
+from access.metadata import storable, text
+from access.owner import OwnerActions
 from access.policy import AccessPolicy
 from access.tokens import TokenSigner
 from access.wrapper_client import (
@@ -67,6 +68,25 @@ class UploadRequest(BaseModel):
         return naming.file_name(naming.uuid_name(file_id, self.name))
 
 
+class MetadataChangeRequest(BaseModel):
+    """Запрос изменения метаинформации. Меняется только пространство создавшего операцию в
+    разделе custom: его в запросе нет, оно определяется по сервису-пользователю."""
+
+    operation_id: UUID
+    file_id: UUID
+    # Поля пространства, которые добавить или обновить. Проверяются, как метаинформация загрузки.
+    update: Annotated[dict[str, Any], AfterValidator(storable)] = {}
+    # Имена полей пространства, которые удалить. Поля, которого нет, удалять не ошибка.
+    delete: list[Annotated[str, AfterValidator(text)]] = []
+
+    @model_validator(mode="after")
+    def update_and_delete_are_disjoint(self) -> Self:
+        # Иначе итог зависел бы от порядка, в котором их применит сервис обработки.
+        if self.update.keys() & set(self.delete):
+            raise ValueError("a field must not be both updated and deleted")
+        return self
+
+
 @dataclass(frozen=True)
 class Upload:
     operation: Operation
@@ -91,16 +111,20 @@ class OperationsService:
         wrapper: WrapperClient,
         signer: TokenSigner,
         policy: AccessPolicy,
+        owner: OwnerActions,
         *,
         issued_id_ttl: timedelta,
         upload_token_ttl: timedelta,
+        instant_deadline: timedelta,
         max_file_size: int,
     ) -> None:
         self._wrapper = wrapper
         self._signer = signer
         self._policy = policy
+        self._owner = owner
         self._issued_id_ttl = issued_id_ttl
         self._upload_token_ttl = upload_token_ttl
+        self._instant_deadline = instant_deadline
         self._max_file_size = max_file_size
 
     def issue_id(self, client: Client) -> tuple[UUID, datetime]:
@@ -124,11 +148,12 @@ class OperationsService:
         # создать ни подмену, ни удаление.
         file_id = uuid4()
         stored_name = request.stored_name(file_id)
+        sent = request.model_dump(mode="json", include=_SENT_FIELDS)
         try:
             operation, created = self._wrapper.create_operation(
                 operation_id=request.operation_id,
                 type=OperationType.UPLOAD,
-                params=request.model_dump(mode="json", include=_SENT_FIELDS)
+                params=sent
                 | {
                     "file_id": str(file_id),
                     "stored_name": stored_name,
@@ -143,14 +168,9 @@ class OperationsService:
                 lock_new_files=[file_id],
             )
         except WrapperRefusedError as refusal:
-            if refusal.reason == "conflicts" and refusal.conflicts is not None:
-                details = {"conflicts": refusal.conflicts.model_dump(mode="json")}
-                raise _rejected("conflicts", context, details) from refusal
-            # id_not_issued, а также id_taken: операцию с этим id создал другой
-            # сервис-пользователь, значит, этому id не выдавался.
-            raise _rejected("id_not_issued", context) from refusal
+            raise _creation_refused(refusal, context) from refusal
 
-        if not created and not _same_upload(operation, request):
+        if not created and not _same(operation, OperationType.UPLOAD, sent):
             raise _rejected("params_mismatch", context)
         if operation.state != OperationState.CREATED:
             logger.info("upload creation repeated, operation has moved on", extra=context)
@@ -168,6 +188,46 @@ class OperationsService:
         logger.info(message, extra=context)
         return Upload(operation, created, token)
 
+    def create_metadata_change(
+        self, client: Client, request: MetadataChangeRequest
+    ) -> tuple[Operation, bool]:
+        """Создать изменение метаинформации и сразу отправить задание: «создана» у него
+        мгновенное. Второе значение — создана ли операция этим запросом. Ответ — операция в
+        фактическом состоянии, в том числе если переход опередила задача крайних сроков."""
+        context = {"operation_id": request.operation_id, "client_id": client.id}
+        if not self._policy.allows(client.id, OperationType.METADATA_CHANGE, (request.file_id,)):
+            raise _rejected("forbidden", context)
+        # Пути файла в операции нет: его берут из индекса после блокировки, когда изменить его
+        # не может никто. Что файл есть, проверяет примитив создания в своей транзакции.
+        sent = request.model_dump(mode="json", exclude={"operation_id"})
+        try:
+            operation, created = self._wrapper.create_operation(
+                operation_id=request.operation_id,
+                type=OperationType.METADATA_CHANGE,
+                params=sent,
+                client_id=client.id,
+                client_name=client.name,
+                deadline=datetime.now(UTC) + self._instant_deadline,
+                lock_existing_files=[request.file_id],
+            )
+        except WrapperRefusedError as refusal:
+            raise _creation_refused(refusal, context) from refusal
+        if not created and not _same(operation, OperationType.METADATA_CHANGE, sent):
+            raise _rejected("params_mismatch", context)
+
+        if operation.state == OperationState.CREATED:
+            # Повтор доводит и операцию, которую первый запрос не успел перевести.
+            try:
+                operation = self._wrapper.transition(operation, OperationState.PROCESSING)
+            except WrapperRefusedError as refusal:
+                # Опередили задача крайних сроков или одновременный повтор.
+                logger.info("metadata change moved on concurrently", extra=context)
+                return refusal.operation or operation, created
+            self._owner.send_job(operation)
+        message = "metadata change created" if created else "metadata change creation repeated"
+        logger.info(message, extra=context | {"state": operation.state})
+        return operation, created
+
     def get(self, client: Client, operation_id: UUID) -> Operation:
         operation = self._wrapper.get_operation(operation_id)
         # Чужие операции сервису-пользователю не видны.
@@ -176,13 +236,18 @@ class OperationsService:
         return operation
 
 
-def _same_upload(operation: Operation, request: UploadRequest) -> bool:
-    """Повтор не противоречит операции: та же загрузка с теми же присланными параметрами."""
-    sent = request.model_dump(mode="json", include=_SENT_FIELDS)
-    return (
-        operation.type == OperationType.UPLOAD
-        and {field: operation.params.get(field) for field in sent} == sent
-    )
+def _same(operation: Operation, type: OperationType, sent: dict[str, Any]) -> bool:
+    """Повтор не противоречит операции: тот же тип и те же присланные параметры."""
+    return operation.type == type and {field: operation.params.get(field) for field in sent} == sent
+
+
+def _creation_refused(refusal: WrapperRefusedError, context: dict[str, Any]) -> RejectedError:
+    if refusal.reason == "conflicts" and refusal.conflicts is not None:
+        details = {"conflicts": refusal.conflicts.model_dump(mode="json")}
+        return _rejected("conflicts", context, details)
+    # id_not_issued, а также id_taken: операцию с этим id создал другой сервис-пользователь,
+    # значит, этому id не выдавался.
+    return _rejected("id_not_issued", context)
 
 
 def _rejected(

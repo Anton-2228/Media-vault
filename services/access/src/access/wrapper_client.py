@@ -17,6 +17,7 @@ from pydantic import AwareDatetime, BaseModel
 
 class OperationType(StrEnum):
     UPLOAD = "upload"  # остальные типы добавят шаги, которые их создают
+    METADATA_CHANGE = "metadata_change"
     DOWNLOAD = "download"
     METADATA_QUERY = "metadata_query"
     SOURCE_LISTING = "source_listing"
@@ -200,6 +201,7 @@ class WrapperClient(ABC):
         deadline: datetime,
         reserve_names: Collection[FileName] = (),
         lock_new_files: Collection[UUID] = (),
+        lock_existing_files: Collection[UUID] = (),
     ) -> tuple[Operation, bool]:
         """Примитив 1. Второе значение — создана ли операция этим вызовом: повтор с тем же id
         возвращает существующую и ничего из своих параметров не применяет."""
@@ -360,6 +362,7 @@ class HttpWrapperClient(WrapperClient):
         deadline: datetime,
         reserve_names: Collection[FileName] = (),
         lock_new_files: Collection[UUID] = (),
+        lock_existing_files: Collection[UUID] = (),
     ) -> tuple[Operation, bool]:
         response = self._request(
             "POST",
@@ -373,6 +376,7 @@ class HttpWrapperClient(WrapperClient):
                 "deadline": deadline.isoformat(),
                 "reserve_names": [name.model_dump() for name in reserve_names],
                 "lock_new_files": [str(file_id) for file_id in lock_new_files],
+                "lock_existing_files": [str(file_id) for file_id in lock_existing_files],
             },
         )
         return Operation.model_validate(response.json()), response.status_code == 201

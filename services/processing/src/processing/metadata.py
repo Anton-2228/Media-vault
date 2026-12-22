@@ -5,6 +5,7 @@
 хранилища (шаг 4.4 дорожной карты).
 """
 
+import copy
 from enum import StrEnum
 from typing import Any
 
@@ -65,6 +66,44 @@ def upload_json(operation: Operation) -> dict[str, Any]:
         },
         "custom": {client_id: custom} if custom else {},
     }
+
+
+def changed_json(previous: dict[str, Any], operation: Operation) -> dict[str, Any]:
+    """Json после изменения метаинформации. Выводится только из прежнего json и операции,
+    поэтому повтор шага пишет те же байты: время изменения — момент перехода в «в обработке».
+
+    Меняется только пространство создавшего операцию и авторство его ключей. Пространство
+    появляется с первым ключом и исчезает с последним; ключ, присланный с прежним значением,
+    считается измененным. Порядок ключей сохраняется, новые идут в конец."""
+    content = copy.deepcopy(previous)
+    params = operation.params
+    at = operation.state_changed_at.isoformat()
+    client_id = str(operation.client_id)
+    custom, authorship = content["custom"], content["system"]["custom_authorship"]
+    namespace = custom.get(client_id, {})
+    keys = authorship.get(client_id, {}).get("keys", {})
+    for key in params["delete"]:
+        namespace.pop(key, None)
+        keys.pop(key, None)
+    for key, value in params["update"].items():
+        namespace[key] = value
+        keys[key] = {"added_at": keys.get(key, {}).get("added_at", at), "modified_at": at}
+    if namespace:
+        custom[client_id] = namespace
+        authorship[client_id] = {"client_name": operation.client_name, "keys": keys}
+    else:
+        custom.pop(client_id, None)
+        authorship.pop(client_id, None)
+    content["system"]["history"].append(
+        {
+            "operation_id": str(operation.id),
+            "change_type": ChangeType.METADATA_CHANGED,
+            "client_id": client_id,
+            "client_name": operation.client_name,
+            "changed_at": at,
+        }
+    )
+    return content
 
 
 def index_entry(content: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:

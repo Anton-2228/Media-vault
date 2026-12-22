@@ -17,6 +17,7 @@ from access.kafka import KafkaSendError, Producer
 from access.metrics import JOBS_RESENT, OPERATIONS_PICKED_UP, OPERATIONS_STUCK_IN_ROLLBACK
 from access.settings import Settings
 from access.wrapper_client import (
+    IndexSearch,
     Operation,
     OperationState,
     OperationType,
@@ -42,7 +43,10 @@ class TransferResult(StrEnum):
 
 
 # Тип изменения в событии по типу операции: те же значения, что `change_type` в истории json.
-_CHANGE_TYPES = {OperationType.UPLOAD: "added"}
+_CHANGE_TYPES = {
+    OperationType.UPLOAD: "added",
+    OperationType.METADATA_CHANGE: "metadata_changed",
+}
 
 
 def _undone_by_worker(step: Step) -> bool:
@@ -315,7 +319,6 @@ class OwnerActions:
         """Строго по порядку: событие с подтверждением кафки, перевод в `completed`, задание на
         очистку корзины. Упав до перевода, сервис опубликует событие повторно, а не потеряет."""
         params = operation.params
-        metadata_path = "/".join(["metadata", *params["source"], f"{params['stored_name']}.json"])
         event = {
             "format_version": EVENT_FORMAT_VERSION,
             "change_type": _CHANGE_TYPES[operation.type],
@@ -323,7 +326,7 @@ class OwnerActions:
             "operation_id": str(operation.id),
             "client_id": str(operation.client_id),
             "client_name": operation.client_name,
-            "metadata": json.loads(self._wrapper.read(metadata_path)),
+            "metadata": json.loads(self._wrapper.read(self._json_path(operation))),
         }
         self._producer.send(self._events_topic, operation.id, event)
         context = {"operation_id": operation.id, "client_id": operation.client_id}
@@ -331,6 +334,17 @@ class OwnerActions:
         operation = self._wrapper.complete(operation)
         logger.info("operation completed, names and locks released", extra=context)
         self.send_job(operation)
+
+    def _json_path(self, operation: Operation) -> str:
+        """Путь json файла операции. Загрузка задала его сама, путь остальных берется из индекса:
+        файл заблокирован до завершения, поэтому переместить его никто не мог."""
+        params = operation.params
+        if operation.type == OperationType.UPLOAD:
+            return "/".join(["metadata", *params["source"], f"{params['stored_name']}.json"])
+        [entry] = self._wrapper.search_index(
+            IndexSearch(file_ids=[params["file_id"]], limit=1)
+        ).entries
+        return entry.metadata_path
 
     def _release(self, operation: Operation) -> None:
         """Примитив 6: резервирования, блокировки и токены сняты, операция в `rolled_back`."""

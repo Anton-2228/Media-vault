@@ -42,9 +42,14 @@ class FakeWrapper:
         self.listings: dict[str | None, list[dict]] = {}
         self.requests: list[httpx.Request] = []
         self.unavailable = False
+        # Вызывается до ответа на каждый запрос: так тест вклинивается в ход действия. Ответ
+        # хука, если он есть, заменяет ответ заглушки.
+        self.before_request: Callable[[httpx.Request], httpx.Response | None] = lambda _: None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if (response := self.before_request(request)) is not None:
+            return response
         if self.unavailable:
             return httpx.Response(503, json={"code": "storage_unavailable"})
         body = json.loads(request.content) if request.content else None
@@ -147,12 +152,16 @@ class FakeWrapper:
 
         names = [(name["source"], name["name"]) for name in body["reserve_names"]]
         taken = [name for name in names if name in self.reservations or name in self.index]
-        locked = [file_id for file_id in body["lock_new_files"] if file_id in self.locks]
-        if taken or locked:
+        existing = body.get("lock_existing_files", [])
+        files = body["lock_new_files"] + existing
+        locked = [file_id for file_id in files if file_id in self.locks]
+        indexed = {entry["file_id"] for entry in self.index_entries}
+        not_found = [file_id for file_id in existing if file_id not in indexed]
+        if taken or locked or not_found:
             conflicts = {
                 "names_taken": [{"source": source, "name": name} for source, name in taken],
                 "files_locked": locked,
-                "files_not_found": [],
+                "files_not_found": not_found,
             }
             return _refused("conflicts", None, conflicts)
 
@@ -173,7 +182,7 @@ class FakeWrapper:
         }
         self.operations[body["id"]] = operation
         self.reservations |= {name: body["id"] for name in names}
-        self.locks |= {file_id: body["id"] for file_id in body["lock_new_files"]}
+        self.locks |= {file_id: body["id"] for file_id in files}
         return httpx.Response(201, json=operation)
 
     def _search(self, body: dict) -> httpx.Response:

@@ -18,7 +18,7 @@ from access.api.schemas import (
     OperationResponse,
     UploadResponse,
 )
-from access.operations import UploadRequest
+from access.operations import MetadataChangeRequest, UploadRequest
 from access.queries import (
     DownloadRequest,
     MetadataPage,
@@ -56,6 +56,19 @@ def create_upload(
         # ttl токена — крайний срок «создана»: повтор создания его не продлевает.
         expires_at=upload.operation.deadline if issued else None,
     )
+
+
+@router.post("/metadata-changes")
+def create_metadata_change(
+    body: MetadataChangeRequest,
+    client: ClientDependency,
+    service: ServiceDependency,
+    response: Response,
+) -> OperationResponse:
+    operation, created = service.create_metadata_change(client, body)
+    if created:
+        response.status_code = status.HTTP_201_CREATED
+    return OperationResponse(operation_id=operation.id, type=operation.type, state=operation.state)
 
 
 @router.post("/downloads", status_code=status.HTTP_201_CREATED)
