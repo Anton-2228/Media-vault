@@ -1,7 +1,7 @@
 """Консьюмер заданий: поток, который только опрашивает брокер, и пул воркеров.
 
 Правила — раздел «ОПЕРАЦИИ» спецификации, «Работа с кафкой в сервисе обработки файлов»: задание
-выполняется в пуле, его партиция на это время стоит на паузе, оффсет подтверждается вручную
+выполняется в пуле, следующие задания его партиции ждут в памяти, оффсет подтверждается вручную
 после задания, при отзыве партиции ее задания прерываются. Консьюмер librdkafka трогает только
 поток консьюмера: воркеры передают ему исходы через очередь.
 """
@@ -23,6 +23,11 @@ from processing.metrics import CONSUMER_LAG
 
 logger = logging.getLogger(__name__)
 
+# Сколько заданий партиции ждут в памяти. При стольких партиция встает на паузу, а снимается с
+# нее, когда осталась половина: после снятия следующее сообщение приходит через 0,4-0,9 с, и
+# воркеру должно хватить работы на это время.
+MAX_WAITING = 100
+
 
 class JobMessage(BaseModel):
     """Задание по контракту сервиса доступа (его `README.md`, раздел «Задания в кафке»)."""
@@ -37,10 +42,11 @@ class _Partition:
     """Задания одной назначенной партиции: в работе не больше одного."""
 
     cancelled: threading.Event = field(default_factory=threading.Event)
-    # Сообщения, полученные, пока задание партиции в работе: librdkafka мог выбрать их из
-    # брокера до паузы. Выполняются по порядку после подтверждения текущего.
+    # Сообщения, полученные, пока задание партиции в работе. Выполняются по порядку после
+    # подтверждения текущего.
     waiting: deque[confluent_kafka.Message] = field(default_factory=deque)
     busy: bool = False
+    paused: bool = False
 
 
 class JobConsumer:
@@ -95,7 +101,8 @@ class JobConsumer:
         try:
             while not self._stopped.is_set():
                 self._commit_finished(consumer)
-                message = consumer.poll(0.2)
+                # Столько же ждет завершенное задание, прежде чем начнется следующее.
+                message = consumer.poll(0.02)
                 if message is None:
                     continue
                 if message.error() is not None:
@@ -134,8 +141,10 @@ class JobConsumer:
             return
         partition.waiting.append(message)
         if not partition.busy:
-            consumer.pause([confluent_kafka.TopicPartition(message.topic(), message.partition())])
             self._start_next(partition)
+        if len(partition.waiting) >= MAX_WAITING and not partition.paused:
+            consumer.pause([confluent_kafka.TopicPartition(message.topic(), message.partition())])
+            partition.paused = True
 
     def _start_next(self, partition: _Partition) -> None:
         message = partition.waiting.popleft()
@@ -182,9 +191,11 @@ class JobConsumer:
                 self._start_next(partition)
             else:
                 partition.busy = False
+            if partition.paused and len(partition.waiting) <= MAX_WAITING // 2:
                 consumer.resume(
                     [confluent_kafka.TopicPartition(message.topic(), message.partition())]
                 )
+                partition.paused = False
 
     def _update_lag(self, report: str) -> None:
         """Статистика librdkafka: отставание по партициям — до последнего подтвержденного."""

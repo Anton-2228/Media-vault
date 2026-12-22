@@ -15,7 +15,7 @@ from fake_wrapper import FakeWrapper
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
-from processing.consumer import JobConsumer
+from processing.consumer import MAX_WAITING, JobConsumer
 from processing.jobs import JobRunner, Outcome
 from processing.kafka import KafkaProducer
 
@@ -175,6 +175,60 @@ def test_jobs_run_one_at_a_time_and_offsets_are_committed(kafka: str):
     assert again.outcomes == [Outcome.STALE]
 
 
+class ListingRunner(JobRunner):
+    """Запоминает задания по порядку; первое держит, пока тест не отпустит его."""
+
+    def __init__(self) -> None:
+        self.operations: list[uuid.UUID] = []
+        self.release = threading.Event()
+
+    def run(self, operation_id: uuid.UUID, state: str, cancelled: threading.Event) -> Outcome:
+        self.operations.append(operation_id)
+        self.release.wait(60)
+        return Outcome.PROCESSED
+
+
+def committed_offset(kafka: str, group: str, topic: str) -> int:
+    reader = confluent_kafka.Consumer({"bootstrap.servers": kafka, "group.id": group})
+    try:
+        [partition] = reader.committed([confluent_kafka.TopicPartition(topic, 0)], timeout=10)
+        return partition.offset
+    finally:
+        reader.close()
+
+
+def test_long_queue_is_processed_in_order_and_without_idling(kafka: str):
+    """Очередь в несколько буферов: пока первое задание идет, в памяти не больше одного буфера,
+    затем все задания выполняются по порядку и без потерь. Пауза партиции на каждое задание
+    стоила 0,4-0,9 с, то есть минуты на всю очередь."""
+    jobs_topic, group = f"jobs-{uuid.uuid4()}", f"processing-{uuid.uuid4()}"
+    operations = [uuid.uuid4() for _ in range(3 * MAX_WAITING)]
+    producer = KafkaProducer(kafka, MAX_MESSAGE_BYTES)
+    for operation_id in operations:
+        job = {"format_version": 1, "operation_id": str(operation_id), "state": "processing"}
+        producer.send(jobs_topic, operation_id, job)
+    producer.close()
+
+    runner = ListingRunner()
+    consumer = build_consumer(kafka, runner, group, jobs_topic)
+    consumer.start()
+    try:
+        wait_for(lambda: consumer._partitions.get(0) is not None)
+        wait_for(lambda: consumer._partitions[0].paused)
+        time.sleep(2)
+        assert len(consumer._partitions[0].waiting) == MAX_WAITING
+        assert len(runner.operations) == 1
+        started = time.monotonic()
+        runner.release.set()
+        wait_for(lambda: len(runner.operations) == len(operations))
+        assert time.monotonic() - started < 30
+    finally:
+        runner.release.set()
+        consumer.stop()
+    assert runner.operations == operations
+    assert committed_offset(kafka, group, jobs_topic) == len(operations)
+
+
 def create_topic(kafka: str, topic: str) -> None:
     """Пока топика нет, консьюмер в группу не входит. Обычно топик создает первая отправка."""
     admin = confluent_kafka.admin.AdminClient({"bootstrap.servers": kafka})
@@ -222,15 +276,17 @@ def assert_processed_once(wrapper: FakeWrapper, operation_id: str, producer: Rec
 
 def test_revoked_job_is_redone_when_the_partition_comes_back(kafka: str):
     """Перебалансировка (eager) отзывает партицию посреди задания и назначает ее тому же
-    экземпляру. Прерванное задание не пишет шаг, а неподтвержденное сообщение приходит снова,
-    хотя до отзыва партиция стояла на паузе."""
+    экземпляру. Прерванное задание не пишет шаг, а все неподтвержденные сообщения, и оно, и
+    ждавшие в буфере, приходят снова, хотя до отзыва партиция стояла на паузе."""
     jobs_topic, group = f"jobs-{uuid.uuid4()}", f"processing-{uuid.uuid4()}"
     other_topic = f"other-{uuid.uuid4()}"
     create_topic(kafka, other_topic)
     wrapper, operation_id, moved, release = held_upload()
     producer = RecordingProducer()
     runner = RecordingRunner(build_runner(wrapper, producer), exclusive=False)
-    send_jobs(kafka, jobs_topic, operation_id, 1)
+    # Буфер полон, и еще столько же сообщений осталось у брокера.
+    count = 2 * MAX_WAITING
+    send_jobs(kafka, jobs_topic, operation_id, count)
     consumer = build_consumer(kafka, runner, group, jobs_topic)
     # Участник той же группы с другим топиком: его вход перебалансирует группу, а партиция
     # заданий возвращается единственному подписчику.
@@ -238,6 +294,7 @@ def test_revoked_job_is_redone_when_the_partition_comes_back(kafka: str):
     consumer.start()
     try:
         assert moved.wait(60)
+        wait_for(lambda: consumer._partitions[0].paused)
         other.subscribe([other_topic])
 
         def redone() -> bool:
@@ -246,14 +303,15 @@ def test_revoked_job_is_redone_when_the_partition_comes_back(kafka: str):
 
         wait_for(redone)
         release.set()
-        wait_for(lambda: len(runner.outcomes) == 2)
+        wait_for(lambda: len(runner.outcomes) == count + 1)
     finally:
         release.set()
         consumer.stop()
         other.close()
 
-    assert runner.started == 2
-    assert sorted(runner.outcomes) == [Outcome.PROCESSED, Outcome.REVOKED]
+    assert runner.started == count + 1
+    assert runner.outcomes.count(Outcome.REVOKED) == 1
+    assert runner.outcomes.count(Outcome.PROCESSED) == 1
     assert_processed_once(wrapper, operation_id, producer)
 
 
