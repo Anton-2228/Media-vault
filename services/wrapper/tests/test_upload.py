@@ -58,7 +58,7 @@ def test_body_with_the_declared_size_and_hash_is_stored_and_reported(
     assert response.status_code == 204
     assert (storage_root / f"temp/{operation_id}/{NAME}").read_bytes() == b"photo"
     assert reporter.about(operation_id) == [
-        (operation_id, "upload", TransferResult.COMPLETED, None)
+        (operation_id, "upload", TransferResult.COMPLETED, None, None)
     ]
 
 
@@ -87,7 +87,7 @@ def test_body_that_differs_from_the_declared_one_is_not_kept_and_reported_aborte
     assert response.json() == {"code": "transfer_aborted", "reason": reason}
     assert_nothing_kept(storage_root, operation_id)
     assert reporter.about(operation_id) == [
-        (operation_id, "upload", TransferResult.ABORTED, reason)
+        (operation_id, "upload", TransferResult.ABORTED, reason, None)
     ]
 
 
@@ -130,7 +130,7 @@ def test_unavailable_storage_gives_storage_unavailable_and_is_reported_aborted(
 
     assert (response.status_code, response.json()) == (503, {"code": "storage_unavailable"})
     assert reporter.messages == [
-        (operation_id, "upload", TransferResult.ABORTED, AbortReason.STORAGE_FAILED)
+        (operation_id, "upload", TransferResult.ABORTED, AbortReason.STORAGE_FAILED, None)
     ]
 
 
@@ -178,7 +178,7 @@ def test_broken_connection_is_not_kept_and_reported_aborted(database_url: str, t
 
     assert_nothing_kept(tmp_path, operation_id)
     assert reporter.messages == [
-        (operation_id, "upload", TransferResult.ABORTED, AbortReason.DISCONNECTED)
+        (operation_id, "upload", TransferResult.ABORTED, AbortReason.DISCONNECTED, None)
     ]
 
 
@@ -230,6 +230,7 @@ def test_http_reporter_posts_the_result_to_access():
         "action": "upload",
         "result": "aborted",
         "reason": "too_short",
+        "file_id": None,
     }
 
 

@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 QUEUE = "access"
 
 # Изменяющие операции: по крайнему сроку они откатываются. Подмену, изменение метаинформации и
-# удаление добавят шаги 4.1–4.3, срок скачивания — шаг 3.2.
+# удаление добавят шаги 4.1–4.3.
 _MUTATING_TYPES = [OperationType.UPLOAD]
 # Чтения, которые выполняются внутри запроса: по крайнему сроку они переводятся в «ошибка».
 _SYNCHRONOUS_READS = [OperationType.METADATA_QUERY, OperationType.SOURCE_LISTING]
@@ -107,14 +107,18 @@ def register_tasks(
     @app.task(name="access.handle_expired", shared=False)
     def handle_expired() -> None:
         """Задача крайних сроков: изменяющие операции с истекшим сроком в «создана» и
-        «загружается» откатываются, кроме загрузок с целиком принятым файлом, чтения в «создана»
-        переводятся в «ошибка»."""
+        «загружается» откатываются, кроме загрузок с целиком принятым файлом, скачивания в
+        «создана» завершаются, чтения внутри запроса в «создана» переводятся в «ошибка»."""
         expired = wrapper.select(
             [OperationState.CREATED, OperationState.UPLOADING],
             types=_MUTATING_TYPES,
             deadline_passed=True,
         )
         _each(expired, owner.expire)
+        downloads = wrapper.select(
+            [OperationState.CREATED], types=[OperationType.DOWNLOAD], deadline_passed=True
+        )
+        _each(downloads, owner.expire_download)
 
         def fail(operation: Operation) -> None:
             # Запрос, который ее вел, оборвался: сервис доступа упал или не смог перевести ее.

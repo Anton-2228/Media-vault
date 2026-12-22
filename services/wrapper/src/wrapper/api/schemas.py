@@ -18,7 +18,7 @@ from wrapper.database.dto import (
     OperationType,
     ServiceFields,
 )
-from wrapper.storage.interface import TEMP, TOP_LEVEL_DIRECTORIES
+from wrapper.storage.interface import FILE_STORAGE, TEMP, TOP_LEVEL_DIRECTORIES
 
 
 def _inside_layout(path: str) -> str:
@@ -121,23 +121,39 @@ class StartDownloadRequest(BaseModel):
     limit: TransferLimit
 
 
-class UploadHeaders(BaseModel):
+class TransferHeaders(BaseModel):
     """Заголовки, которые gateway ставит по ответу сервиса доступа на проверку токена.
 
     Значения берутся из операции; от сервиса-пользователя приходят только токен и тело.
     """
 
     x_operation_id: UUID
-    x_transfer_action: Literal["upload"]
     # Путь в percent-кодировке UTF-8: в заголовке допустим только ASCII, а имя файла — нет.
     x_transfer_path: str
-    x_transfer_size: int = Field(ge=0)
-    x_transfer_sha256: str = Field(pattern="^[0-9a-fA-F]{64}$")
 
     @field_validator("x_transfer_path")
     @classmethod
     def decode_path(cls, path: str) -> str:
         return _inside_layout(unquote(path, errors="strict"))
+
+
+class DownloadHeaders(TransferHeaders):
+    x_transfer_action: Literal["download"]
+    # Файл токена: по нему отмечается конец передачи и сообщается, о каком файле результат.
+    x_transfer_file_id: UUID
+
+    @model_validator(mode="after")
+    def path_in_file_storage(self) -> DownloadHeaders:
+        # Отдается только файл по пути из индексной записи, другой путь — ошибка конфигурации.
+        if self.x_transfer_path.split("/")[0] != FILE_STORAGE:
+            raise ValueError("download path must lie inside file_storage")
+        return self
+
+
+class UploadHeaders(TransferHeaders):
+    x_transfer_action: Literal["upload"]
+    x_transfer_size: int = Field(ge=0)
+    x_transfer_sha256: str = Field(pattern="^[0-9a-fA-F]{64}$")
 
     @model_validator(mode="after")
     def path_of_this_operation(self) -> UploadHeaders:

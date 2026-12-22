@@ -11,7 +11,7 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from uuid import uuid5
+from uuid import UUID, uuid5
 
 from access.kafka import KafkaSendError, Producer
 from access.metrics import JOBS_RESENT, OPERATIONS_PICKED_UP, OPERATIONS_STUCK_IN_ROLLBACK
@@ -32,6 +32,8 @@ EVENT_FORMAT_VERSION = 1
 
 # Значение `type` в данных шага, которым сервис доступа записывает результат передачи.
 TRANSFER_STEP = "transfer_result"
+# Шаг отказа скачивания: каких из запрошенных файлов нет в индексе.
+FILES_NOT_FOUND_STEP = "files_not_found"
 
 
 class TransferResult(StrEnum):
@@ -48,6 +50,11 @@ def _undone_by_worker(step: Step) -> bool:
     оставляет: обертка пишет файл атомарно."""
     data = step.data
     return not (data.get("type") == TRANSFER_STEP and data.get("result") == TransferResult.ABORTED)
+
+
+def _transferred_files(steps: list[Step]) -> set[str]:
+    """Файлы скачивания, по которым есть результат передачи, переданные или оборванные."""
+    return {step.data["file_id"] for step in steps if step.data.get("type") == TRANSFER_STEP}
 
 
 class OwnerActions:
@@ -152,6 +159,87 @@ class OwnerActions:
         if operation.state == OperationState.UPLOADING and self.finish_lost_transfer(operation):
             return
         self.roll_back(operation)
+
+    def finish_download_transfer(
+        self, operation: Operation, file_id: UUID, result: TransferResult, reason: str | None
+    ) -> None:
+        """Записать результат передачи одного файла скачивания и завершить операцию, когда
+        результаты есть по всем файлам. Оборванная передача откатом не считается: токен
+        израсходован, и сервис-пользователь создает новое скачивание. Повтор и одновременный
+        вызов ничего не меняют."""
+        context = {
+            "operation_id": operation.id,
+            "client_id": operation.client_id,
+            "file_id": file_id,
+        }
+        if operation.state != OperationState.CREATED:
+            # Повтор сообщения или передача, закончившаяся после завершения по ttl токенов.
+            logger.warning("stale transfer result", extra=context | {"state": operation.state})
+            return
+        try:
+            steps = self._record_file_transfer(operation, file_id, result, reason)
+            logger.info("transfer result recorded", extra=context | {"result": result})
+            if set(operation.params["file_ids"]) <= _transferred_files(steps):
+                self._wrapper.complete(operation)
+                logger.info("download completed, every file has its result", extra=context)
+        except WrapperRefusedError as refusal:
+            # Операцию завершил результат другого файла или задача крайних сроков.
+            logger.info(
+                "operation left created concurrently", extra=context | {"reason": refusal.reason}
+            )
+
+    def expire_download(self, operation: Operation) -> None:
+        """ttl токенов истек: скачивание завершается, даже если часть файлов не передана, а по
+        шагам видно, какие переданы. Отказ, который не удалось перевести в «ошибка» (шаг
+        `files_not_found`), переводится в «ошибка»."""
+        context = {"operation_id": operation.id, "client_id": operation.client_id}
+        steps = self._wrapper.list_steps(operation.id)
+        if any(step.data.get("type") == FILES_NOT_FOUND_STEP for step in steps):
+            self._wrapper.transition(operation, OperationState.FAILED)
+            logger.warning("rejected download failed by token ttl", extra=context)
+            return
+        self._wrapper.complete(operation)
+        logger.info(
+            "download completed by token ttl",
+            extra=context
+            | {
+                "requested": len(operation.params["file_ids"]),
+                "with_result": len(_transferred_files(steps)),
+            },
+        )
+
+    def _record_file_transfer(
+        self, operation: Operation, file_id: UUID, result: TransferResult, reason: str | None
+    ) -> list[Step]:
+        """Шаг результата передачи файла; ответ — шаги операции вместе с ним. Id шага выводится
+        из id операции и файла: повтор сообщения получит тот же шаг. Результаты разных файлов
+        приходят одновременно, поэтому номер, который занял другой, берется заново."""
+        step_id = uuid5(operation.id, f"{TRANSFER_STEP}/{file_id}")
+        data = {
+            "type": TRANSFER_STEP,
+            "action": "download",
+            "file_id": str(file_id),
+            "result": result,
+            "reason": reason,
+        }
+        while True:
+            steps = self._wrapper.list_steps(operation.id)
+            if any(step.id == step_id for step in steps):
+                return steps
+            try:
+                step = self._wrapper.add_step(
+                    operation.id,
+                    step_id=step_id,
+                    number=len(steps) + 1,
+                    expected_state=OperationState.CREATED,
+                    data=data,
+                )
+            except WrapperRefusedError as refusal:
+                # Каждый такой отказ — записанный результат другого файла, поэтому цикл конечен.
+                if refusal.reason != "number_not_next":
+                    raise
+                continue
+            return [*steps, step]
 
     def _record_transfer(
         self, operation: Operation, action: str, result: TransferResult, reason: str | None

@@ -9,7 +9,7 @@ REQUEST_DURATION = Histogram(
     "Duration of HTTP requests. The _count series is the number of requests.",
     ["method", "endpoint", "status"],
 )
-# Передачи файлов: `action` — upload (скачивание добавит шаг 3.2), `result` — completed или
+# Передачи файлов: `action` — upload или download, `result` — completed или
 # aborted. Оборванные передачи — ряд с result="aborted".
 TRANSFERS = Counter("file_transfers_total", "File transfers by result.", ["action", "result"])
 TRANSFER_BYTES = Counter(

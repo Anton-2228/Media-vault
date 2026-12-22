@@ -39,14 +39,15 @@ TRANSFER_HEADERS = (
     "X-Transfer-Size",
     "X-Transfer-Sha256",
 )
+DOWNLOAD_HEADERS = ("X-Operation-Id", "X-Transfer-Action", "X-Transfer-Path", "X-Transfer-File-Id")
 
 
 class Gateway:
     """Клиент вместо gateway до шага 7.1 (раздел «Тесты» в `ROADMAP.md`).
 
     Сам ставит заголовки сервиса-пользователя, которые gateway ставит по ответу сервиса
-    авторизации. Загрузку ведет так же, как gateway: проверка одноразового токена в сервисе
-    доступа, затем тело файла в обертку с заголовками из ответа проверки.
+    авторизации. Загрузку и скачивание ведет так же, как gateway: проверка одноразового токена
+    в сервисе доступа, затем запрос в обертку с заголовками из ответа проверки.
     """
 
     def __init__(self, access: httpx.Client, wrapper: httpx.Client, client_name: str) -> None:
@@ -90,6 +91,16 @@ class Gateway:
         """Тело файла в обертку с заголовками из ответа успешной проверки токена."""
         headers = {name: check.headers[name] for name in TRANSFER_HEADERS}
         return self._wrapper.put("/transfers/upload", headers=headers, content=body)
+
+    def download(self, token: str) -> httpx.Response:
+        """Ответ проверки токена скачивания, если она отказала, иначе ответ обертки с файлом."""
+        check = self._access.get(
+            "/ext-authz/transfers/download", headers={"X-Transfer-Token": token}
+        )
+        if check.status_code != 200:
+            return check
+        headers = {name: check.headers[name] for name in DOWNLOAD_HEADERS}
+        return self._wrapper.get("/transfers/download", headers=headers)
 
     def wait_until_final(self, operation_id: str) -> str:
         """Состояние операции, как только оно конечное, или последнее по истечении срока."""

@@ -43,7 +43,7 @@ class RecordingReporter(TransferReporter):
 
     def __init__(self) -> None:
         self.messages: list[
-            tuple[uuid.UUID, TransferAction, TransferResult, AbortReason | None]
+            tuple[uuid.UUID, TransferAction, TransferResult, AbortReason | None, uuid.UUID | None]
         ] = []
 
     async def report(
@@ -52,8 +52,9 @@ class RecordingReporter(TransferReporter):
         action: TransferAction,
         result: TransferResult,
         reason: AbortReason | None = None,
+        file_id: uuid.UUID | None = None,
     ) -> None:
-        self.messages.append((operation_id, action, result, reason))
+        self.messages.append((operation_id, action, result, reason, file_id))
 
     async def close(self) -> None:
         pass

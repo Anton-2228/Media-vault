@@ -3,10 +3,12 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import httpx2 as httpx
 import pytest
 from celery import Celery
 from conftest import (
     RecordingProducer,
+    build_client,
     result,
     result_consumer,
     upload_body,
@@ -15,6 +17,7 @@ from conftest import (
 )
 from fake_wrapper import FakeWrapper
 from fastapi.testclient import TestClient
+from test_downloads import create_download, stored
 
 from access.metrics import JOBS_RESENT, JOBS_STUCK, OPERATIONS_PICKED_UP, TRASH_UNCLEANED
 from access.owner import OwnerActions
@@ -416,3 +419,44 @@ def test_reads_left_in_created_past_the_deadline_end_failed(
     run(celery(wrapper, settings, owner), "handle_expired")
 
     assert (query["state"], listing["state"], alive["state"]) == ("failed", "failed", "created")
+
+
+def test_download_past_the_token_ttl_ends_completed_and_shows_the_transferred_files(
+    client: TestClient, wrapper: FakeWrapper, settings: Settings, owner: OwnerActions
+):
+    transferred, missed = stored(wrapper, "a.jpg"), stored(wrapper, "b.jpg")
+    answer = create_download(client, transferred, missed)
+    operation = wrapper.operations[answer["operation_id"]]
+    body = {"action": "download", "result": "completed", "file_id": transferred}
+    client.post(f"/transfers/{operation['id']}/result", json=body)
+    operation["deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+    run(celery(wrapper, settings, owner), "handle_expired")
+
+    assert operation["state"] == "completed"
+    assert operation["id"] not in wrapper.tokens
+    [step] = wrapper.steps[operation["id"]]
+    assert (step["data"]["file_id"], step["data"]["result"]) == (transferred, "completed")
+
+
+def test_rejected_download_left_in_created_ends_failed_past_the_token_ttl(
+    wrapper: FakeWrapper, settings: Settings, owner: OwnerActions
+):
+    handle = wrapper.handle
+
+    def refuse_transition(request):
+        if request.url.path.endswith("/transition"):
+            return httpx.Response(503, json={"code": "storage_unavailable"})
+        return handle(request)
+
+    wrapper.handle = refuse_transition
+    with build_client(wrapper, settings) as client:
+        response = client.post("/downloads", json={"file_ids": [str(uuid.uuid4())]})
+    wrapper.handle = handle
+    operation = wrapper.operations[response.json()["operation_id"]]
+    assert operation["state"] == "created"
+    operation["deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+    run(celery(wrapper, settings, owner), "handle_expired")
+
+    assert operation["state"] == "failed"

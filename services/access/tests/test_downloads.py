@@ -214,3 +214,92 @@ def test_transfer_limit_comes_from_the_settings(wrapper: FakeWrapper):
 
         assert check(client, issued[first]).status_code == 200
         assert check(client, issued[second]).status_code == 429
+
+
+def report(client: TestClient, operation_id: str, file_id: str | None, result: str = "completed"):
+    """Сообщение обертки о результате передачи файла скачивания."""
+    reason = None if result == "completed" else "disconnected"
+    body = {"action": "download", "result": result, "reason": reason, "file_id": file_id}
+    return client.post(f"/transfers/{operation_id}/result", json=body)
+
+
+def transfer_steps(wrapper: FakeWrapper, operation_id: str) -> list[tuple[int, str, str]]:
+    return [
+        (step["number"], step["data"]["file_id"], step["data"]["result"])
+        for step in wrapper.steps.get(operation_id, [])
+        if step["data"]["type"] == "transfer_result"
+    ]
+
+
+def test_each_transfer_result_is_recorded_and_the_last_one_completes_the_download(
+    client: TestClient, wrapper: FakeWrapper
+):
+    first, second = stored(wrapper, "a.jpg"), stored(wrapper, "b.jpg")
+    answer = create_download(client, first, second)
+    operation_id = answer["operation_id"]
+    for token in tokens(answer).values():
+        assert check(client, token).status_code == 200
+
+    assert report(client, operation_id, first).status_code == 204
+    assert report(client, operation_id, first, "aborted").status_code == 204
+    assert wrapper.operations[operation_id]["state"] == "created"
+    assert report(client, operation_id, second, "aborted").status_code == 204
+
+    # Повтор сообщения не меняет записанного; оборванная передача откатом не считается.
+    assert transfer_steps(wrapper, operation_id) == [
+        (1, first, "completed"),
+        (2, second, "aborted"),
+    ]
+    assert wrapper.steps[operation_id][1]["data"] == {
+        "type": "transfer_result",
+        "action": "download",
+        "file_id": second,
+        "result": "aborted",
+        "reason": "disconnected",
+    }
+    assert wrapper.operations[operation_id]["state"] == "completed"
+    assert wrapper.downloads == {}
+
+
+def test_result_after_the_download_completed_changes_nothing(
+    client: TestClient, wrapper: FakeWrapper
+):
+    file_id = stored(wrapper)
+    operation_id = create_download(client, file_id)["operation_id"]
+    report(client, operation_id, file_id)
+
+    assert report(client, operation_id, file_id, "aborted").status_code == 204
+
+    assert transfer_steps(wrapper, operation_id) == [(1, file_id, "completed")]
+
+
+def test_result_whose_step_number_was_taken_concurrently_gets_the_next_one(
+    wrapper: FakeWrapper, settings: Settings
+):
+    first, second = stored(wrapper, "a.jpg"), stored(wrapper, "b.jpg")
+    handle, steps = wrapper.handle, wrapper.steps
+
+    def other_result_first(request: httpx.Request) -> httpx.Response:
+        # Результат второго файла записан между чтением шагов и записью шага первого.
+        if request.method == "POST" and request.url.path.endswith("/steps") and not steps:
+            operation_id = request.url.path.split("/")[2]
+            data = {"type": "transfer_result", "file_id": second, "result": "completed"}
+            steps[operation_id] = [{"id": str(uuid.uuid4()), "number": 1, "data": data}]
+        return handle(request)
+
+    wrapper.handle = other_result_first
+    with build_client(wrapper, settings) as client:
+        operation_id = create_download(client, first, second)["operation_id"]
+        assert report(client, operation_id, first).status_code == 204
+
+    assert transfer_steps(wrapper, operation_id) == [
+        (1, second, "completed"),
+        (2, first, "completed"),
+    ]
+    assert wrapper.operations[operation_id]["state"] == "completed"
+
+
+def test_download_result_without_its_file_is_rejected(client: TestClient, wrapper: FakeWrapper):
+    operation_id = create_download(client, stored(wrapper))["operation_id"]
+
+    assert report(client, operation_id, None).status_code == 422

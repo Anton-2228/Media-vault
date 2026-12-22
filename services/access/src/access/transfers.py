@@ -17,6 +17,7 @@ from access.wrapper_client import (
     DownloadStart,
     Operation,
     OperationState,
+    OperationType,
     WrapperClient,
     WrapperRefusedError,
 )
@@ -99,11 +100,20 @@ class TransfersService:
         return started
 
     def record_result(
-        self, operation_id: UUID, action: str, result: TransferResult, reason: str | None
+        self,
+        operation_id: UUID,
+        action: str,
+        result: TransferResult,
+        reason: str | None,
+        file_id: UUID | None = None,
     ) -> None:
-        """Записать результат передачи шагом и вывести операцию из `uploading`. Повтор того
-        же сообщения ничего не меняет."""
+        """Записать результат передачи шагом: загрузку вывести из `uploading`, скачивание
+        завершить, когда есть результаты по всем файлам. Повтор того же сообщения ничего не
+        меняет."""
         operation = self._wrapper.get_operation(operation_id)
+        if operation.type == OperationType.DOWNLOAD:
+            self._owner.finish_download_transfer(operation, file_id, result, reason)
+            return
         context = {"operation_id": operation_id, "client_id": operation.client_id}
         if operation.state != OperationState.UPLOADING:
             # Повтор сообщения или передача, операцию которой уже вывел крайний срок.

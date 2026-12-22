@@ -15,7 +15,8 @@ logger = logging.getLogger(__name__)
 
 
 class TransferAction(StrEnum):
-    UPLOAD = "upload"  # скачивание добавит шаг 3.2
+    UPLOAD = "upload"
+    DOWNLOAD = "download"
 
 
 class TransferResult(StrEnum):
@@ -41,9 +42,11 @@ class TransferReporter(ABC):
         action: TransferAction,
         result: TransferResult,
         reason: AbortReason | None = None,
+        file_id: UUID | None = None,
     ) -> None:
-        """Сообщить результат. Не бросает исключений: если сообщение не дошло, операцию из
-        `uploading` выведет периодическая задача сервиса доступа по крайнему сроку."""
+        """Сообщить результат; `file_id` — файл скачивания, у загрузки его нет. Не бросает
+        исключений: если сообщение не дошло, операцию выведет периодическая задача сервиса
+        доступа по крайнему сроку."""
 
     @abstractmethod
     async def close(self) -> None:
@@ -61,14 +64,21 @@ class HttpTransferReporter(TransferReporter):
         action: TransferAction,
         result: TransferResult,
         reason: AbortReason | None = None,
+        file_id: UUID | None = None,
     ) -> None:
-        body = {"action": action, "result": result, "reason": reason}
+        body = {
+            "action": action,
+            "result": result,
+            "reason": reason,
+            "file_id": None if file_id is None else str(file_id),
+        }
         try:
             response = await self._client.post(f"/transfers/{operation_id}/result", json=body)
             response.raise_for_status()
         except httpx.HTTPError as error:
-            # shortcut: одна попытка без повторов. Потерянный результат успешной загрузки
-            # откатит операцию по крайнему сроку; повторы добавить, если это станет заметно.
+            # shortcut: одна попытка без повторов. Загрузку с потерянным результатом доведет
+            # периодическая задача сервиса доступа, скачивание завершится по ttl токенов без
+            # результата этого файла; повторы добавить, если это станет заметно.
             logger.warning(
                 "transfer result not delivered to access",
                 extra={"operation_id": operation_id, "result": result, "error": str(error)},

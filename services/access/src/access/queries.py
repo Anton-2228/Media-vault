@@ -25,6 +25,7 @@ from access import naming
 from access.metadata import text
 from access.metrics import METADATA_DIVERGENCES
 from access.operations import Client, RejectedError
+from access.owner import FILES_NOT_FOUND_STEP
 from access.policy import AccessPolicy
 from access.tokens import TokenSigner
 from access.wrapper_client import (
@@ -234,7 +235,7 @@ class ReadQueries:
                     step_id=uuid4(),
                     number=1,
                     expected_state=OperationState.CREATED,
-                    data={"type": "files_not_found", "file_ids": missing},
+                    data={"type": FILES_NOT_FOUND_STEP, "file_ids": missing},
                 )
                 details = {"operation_id": str(operation.id), "file_ids": missing}
                 raise RejectedError("files_not_found", details)

@@ -2,12 +2,12 @@
 присылает обертка. Заголовков сервиса-пользователя на этих маршрутах нет: bearer-token на
 маршрутах передачи не проверяется, сервис-пользователь известен из операции."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from access.api.dependencies import TransfersDependency
 from access.owner import TransferResult
@@ -52,13 +52,21 @@ def check_download_token(
 
 
 class TransferResultMessage(BaseModel):
-    action: Literal["upload"]  # скачивание добавит шаг 3.2
+    action: Literal["upload", "download"]
     result: TransferResult
     reason: str | None = None
+    # Файл скачивания: передач у операции скачивания несколько.
+    file_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def download_names_its_file(self) -> Self:
+        if self.action == "download" and self.file_id is None:
+            raise ValueError("download result must name its file_id")
+        return self
 
 
 @router.post("/transfers/{operation_id}/result", status_code=status.HTTP_204_NO_CONTENT)
 def record_transfer_result(
     operation_id: UUID, body: TransferResultMessage, transfers: TransfersDependency
 ) -> None:
-    transfers.record_result(operation_id, body.action, body.result, body.reason)
+    transfers.record_result(operation_id, body.action, body.result, body.reason, body.file_id)
