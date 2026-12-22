@@ -64,8 +64,10 @@ def create_app(
     )
     app.state.queries = ReadQueries(
         wrapper,
+        signer,
         policy,
         deadline=timedelta(seconds=settings.query_deadline),
+        download_token_ttl=timedelta(seconds=settings.download_token_ttl),
         max_page_size=settings.max_page_size,
     )
     app.state.transfers = TransfersService(
@@ -74,6 +76,7 @@ def create_app(
         owner,
         max_file_size=settings.max_file_size,
         max_transfer_duration=timedelta(seconds=settings.max_transfer_duration),
+        max_transfers=settings.max_transfers,
     )
     app.add_middleware(MetricsMiddleware)
     app.include_router(operations_router)

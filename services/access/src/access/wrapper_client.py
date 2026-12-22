@@ -5,7 +5,7 @@
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -17,6 +17,7 @@ from pydantic import AwareDatetime, BaseModel
 
 class OperationType(StrEnum):
     UPLOAD = "upload"  # остальные типы добавят шаги, которые их создают
+    DOWNLOAD = "download"
     METADATA_QUERY = "metadata_query"
     SOURCE_LISTING = "source_listing"
 
@@ -37,6 +38,10 @@ class OperationState(StrEnum):
     NEEDS_INTERVENTION = "needs_intervention"
 
 
+# Столько id принимает поиск обертки за один вызов.
+MAX_FILE_IDS = 1000
+
+
 class Operation(BaseModel):
     """Операция в ответах обертки. Тип и состояние — строки: обертка узнает о новых раньше."""
 
@@ -53,6 +58,15 @@ class Operation(BaseModel):
     resends: int = 0
     next_attempt_at: datetime | None = None
     trash_cleaned: bool = False
+
+
+class DownloadStart(BaseModel):
+    """Израсходованный токен скачивания: операция и файл, который по нему отдается."""
+
+    operation: Operation
+    file_id: UUID
+    # Путь файла в хранилище из индексной записи.
+    file_path: str
 
 
 class Batch(BaseModel):
@@ -191,14 +205,23 @@ class WrapperClient(ABC):
         возвращает существующую и ничего из своих параметров не применяет."""
 
     @abstractmethod
-    def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
+    def replace_tokens(
+        self, operation_id: UUID, tokens: Collection[str] | Mapping[str, UUID]
+    ) -> None:
         """Примитив 9: аннулировать токены операции и записать новые, только если она в
-        `created`."""
+        `created`. Токены загрузки — списком, токены скачивания — с id файла каждого."""
 
     @abstractmethod
-    def start_upload(self, token: str, deadline: datetime) -> Operation:
+    def start_upload(self, token: str, deadline: datetime, limit: int) -> Operation:
         """Примитив 4: израсходовать токен и перевести его операцию из `created` в `uploading`
-        с крайним сроком `deadline`. Ответ — операция после перехода."""
+        с крайним сроком `deadline`, если у сервиса-пользователя идет меньше `limit` передач.
+        Ответ — операция после перехода."""
+
+    @abstractmethod
+    def start_download(self, token: str, limit: int) -> DownloadStart:
+        """Примитив 12: израсходовать токен скачивания, если файл есть в индексе, не
+        заблокирован и у сервиса-пользователя идет меньше `limit` передач. Операция остается в
+        `created`."""
 
     @abstractmethod
     def get_operation(self, operation_id: UUID) -> Operation: ...
@@ -354,14 +377,21 @@ class HttpWrapperClient(WrapperClient):
         )
         return Operation.model_validate(response.json()), response.status_code == 201
 
-    def replace_tokens(self, operation_id: UUID, tokens: Collection[str]) -> None:
+    def replace_tokens(
+        self, operation_id: UUID, tokens: Collection[str] | Mapping[str, UUID]
+    ) -> None:
+        if isinstance(tokens, Mapping):
+            tokens = [{"token": token, "file_id": str(file)} for token, file in tokens.items()]
         self._request("PUT", f"/operations/{operation_id}/tokens", {"tokens": list(tokens)})
 
-    def start_upload(self, token: str, deadline: datetime) -> Operation:
-        response = self._request(
-            "POST", "/tokens/start-upload", {"token": token, "deadline": deadline.isoformat()}
-        )
-        return Operation.model_validate(response.json())
+    def start_upload(self, token: str, deadline: datetime, limit: int) -> Operation:
+        body = {"token": token, "deadline": deadline.isoformat(), "limit": limit}
+        return Operation.model_validate(self._request("POST", "/tokens/start-upload", body).json())
+
+    def start_download(self, token: str, limit: int) -> DownloadStart:
+        body = {"token": token, "limit": limit}
+        response = self._request("POST", "/tokens/start-download", body)
+        return DownloadStart.model_validate(response.json())
 
     def get_operation(self, operation_id: UUID) -> Operation:
         return Operation.model_validate(self._request("GET", f"/operations/{operation_id}").json())

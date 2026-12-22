@@ -11,9 +11,16 @@ from access.api.dependencies import (
     ServiceDependency,
     SettingsDependency,
 )
-from access.api.schemas import IssuedIdResponse, OperationResponse, UploadResponse
+from access.api.schemas import (
+    DownloadFile,
+    DownloadResponse,
+    IssuedIdResponse,
+    OperationResponse,
+    UploadResponse,
+)
 from access.operations import UploadRequest
 from access.queries import (
+    DownloadRequest,
     MetadataPage,
     MetadataQueryRequest,
     SourceListingPage,
@@ -48,6 +55,24 @@ def create_upload(
         upload_url=settings.upload_url if issued else None,
         # ttl токена — крайний срок «создана»: повтор создания его не продлевает.
         expires_at=upload.operation.deadline if issued else None,
+    )
+
+
+@router.post("/downloads", status_code=status.HTTP_201_CREATED)
+def create_download(
+    body: DownloadRequest,
+    client: ClientDependency,
+    queries: QueriesDependency,
+    settings: SettingsDependency,
+) -> DownloadResponse:
+    download = queries.create_download(client, body)
+    return DownloadResponse(
+        operation_id=download.operation.id,
+        files=[
+            DownloadFile(file_id=file_id, download_token=token, download_url=settings.download_url)
+            for file_id, token in download.tokens.items()
+        ],
+        expires_at=download.operation.deadline,
     )
 
 

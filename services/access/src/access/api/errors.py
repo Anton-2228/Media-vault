@@ -14,10 +14,14 @@ _REJECTION_STATUS = {
     "forbidden": status.HTTP_403_FORBIDDEN,
     "file_too_large": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "source_not_found": status.HTTP_404_NOT_FOUND,
+    "files_not_found": status.HTTP_404_NOT_FOUND,
     # Проверка одноразового токена: gateway возвращает этот ответ сервису-пользователю.
     "token_invalid": status.HTTP_401_UNAUTHORIZED,
     "length_required": status.HTTP_411_LENGTH_REQUIRED,
     "content_too_large": status.HTTP_413_CONTENT_TOO_LARGE,
+    # «Файл удален». «Файл изменяется» (`file_locked`) — 409, как остальные.
+    "file_not_found": status.HTTP_404_NOT_FOUND,
+    "transfer_limit_reached": status.HTTP_429_TOO_MANY_REQUESTS,
 }
 
 

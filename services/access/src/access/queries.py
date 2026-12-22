@@ -1,10 +1,10 @@
-"""Операции чтения, которые выполняются внутри одного запроса: запрос метаинформации и запрос
-списка источников.
+"""Операции чтения: запрос метаинформации, запрос списка источников и скачивание.
 
-Id такой операции назначает сервис доступа, заранее выданный id не нужен. Операция проходит
-из «создана» в «завершена» или «ошибка» в том же запросе, а крайний срок «создана» нужен на
-случай, если сервис упал посреди запроса: тогда операцию переводит в «ошибка» задача крайних
-сроков.
+Id такой операции назначает сервис доступа, заранее выданный id не нужен. Запрос метаинформации
+и списка источников проходит из «создана» в «завершена» или «ошибка» в том же запросе, а крайний
+срок «создана» нужен на случай, если сервис упал посреди запроса: тогда операцию переводит в
+«ошибка» задача крайних сроков. Скачивание после выдачи токенов остается в «создана» до
+результатов передач или ttl токенов; отклоненное после создания переводится в «ошибка».
 """
 
 import json
@@ -13,6 +13,7 @@ import unicodedata
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Any
@@ -25,7 +26,9 @@ from access.metadata import text
 from access.metrics import METADATA_DIVERGENCES
 from access.operations import Client, RejectedError
 from access.policy import AccessPolicy
+from access.tokens import TokenSigner
 from access.wrapper_client import (
+    MAX_FILE_IDS,
     IndexEntry,
     IndexPosition,
     IndexSearch,
@@ -38,9 +41,6 @@ from access.wrapper_client import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Столько id принимает поиск обертки за один вызов.
-MAX_FILE_IDS = 1000
 
 SourceElements = Annotated[list[str], AfterValidator(naming.source)]
 
@@ -117,6 +117,22 @@ class SourceListingPage(BaseModel):
     sources: list[Source]
 
 
+class DownloadRequest(BaseModel):
+    # Повтор id не дает второго токена на тот же файл.
+    file_ids: Annotated[
+        list[UUID],
+        Field(min_length=1, max_length=MAX_FILE_IDS),
+        AfterValidator(lambda file_ids: list(dict.fromkeys(file_ids))),
+    ]
+
+
+@dataclass(frozen=True)
+class Download:
+    operation: Operation
+    # Токен скачивания каждого запрошенного файла.
+    tokens: dict[UUID, str]
+
+
 def _matches(entry: IndexEntry, content: Any) -> bool:
     """Json соответствует индексной записи: тот же файл, то же содержимое, та же последняя
     запись истории. Иначе одна из сторон отстала от другой."""
@@ -135,14 +151,18 @@ class ReadQueries:
     def __init__(
         self,
         wrapper: WrapperClient,
+        signer: TokenSigner,
         policy: AccessPolicy,
         *,
         deadline: timedelta,
+        download_token_ttl: timedelta,
         max_page_size: int,
     ) -> None:
         self._wrapper = wrapper
+        self._signer = signer
         self._policy = policy
         self._deadline = deadline
+        self._download_token_ttl = download_token_ttl
         self._max_page_size = max_page_size
 
     def query_metadata(self, client: Client, request: MetadataQueryRequest) -> MetadataPage:
@@ -194,6 +214,34 @@ class ReadQueries:
             self._complete(operation, {"type": "listing_result", "found": len(listing.sources)})
         logger.info("source listing completed", extra=context | {"found": len(listing.sources)})
         return SourceListingPage(operation_id=operation.id, sources=listing.sources)
+
+    def create_download(self, client: Client, request: DownloadRequest) -> Download:
+        """Операция скачивания и токен на каждый файл. Файл, удаленный или заблокированный
+        после проверки, отклонит проверка токена."""
+        self._check_policy(client, OperationType.DOWNLOAD, request.file_ids)
+        params = request.model_dump(mode="json")
+        # ttl токенов: по нему операция завершается, даже если часть файлов не скачана.
+        ttl = self._download_token_ttl
+        with self._operation(client, OperationType.DOWNLOAD, params, ttl) as (operation, context):
+            search = IndexSearch(file_ids=request.file_ids, limit=len(request.file_ids))
+            found = {entry.file_id for entry in self._wrapper.search_index(search).entries}
+            missing = [str(file_id) for file_id in request.file_ids if file_id not in found]
+            if missing:
+                # Причина — шагом: по нему задача крайних сроков отличит отказ, который не
+                # удалось перевести в «ошибка», от скачивания, у которого истек ttl токенов.
+                self._wrapper.add_step(
+                    operation.id,
+                    step_id=uuid4(),
+                    number=1,
+                    expected_state=OperationState.CREATED,
+                    data={"type": "files_not_found", "file_ids": missing},
+                )
+                details = {"operation_id": str(operation.id), "file_ids": missing}
+                raise RejectedError("files_not_found", details)
+            tokens = {file_id: self._signer.issue() for file_id in request.file_ids}
+            self._wrapper.replace_tokens(operation.id, {t: f for f, t in tokens.items()})
+        logger.info("download operation created", extra=context | {"files": len(tokens)})
+        return Download(operation, tokens)
 
     def _read(
         self, entries: list[IndexEntry], context: dict[str, Any]
@@ -255,17 +303,22 @@ class ReadQueries:
 
     @contextmanager
     def _operation(
-        self, client: Client, type: OperationType, params: dict[str, Any]
+        self,
+        client: Client,
+        type: OperationType,
+        params: dict[str, Any],
+        deadline: timedelta | None = None,
     ) -> Iterator[tuple[Operation, dict[str, Any]]]:
         """Операция чтения в «создана» на время блока. Блок, который не завершил операцию
-        (`_complete`) и бросил исключение, переводит ее в «ошибка»."""
+        (`_complete`) и бросил исключение, переводит ее в «ошибка». Крайний срок по умолчанию —
+        у чтения внутри запроса."""
         operation, _ = self._wrapper.create_operation(
             operation_id=uuid4(),
             type=type,
             params=params,
             client_id=client.id,
             client_name=client.name,
-            deadline=datetime.now(UTC) + self._deadline,
+            deadline=datetime.now(UTC) + (deadline or self._deadline),
         )
         context = {"operation_id": operation.id, "client_id": client.id, "type": type}
         try:

@@ -118,6 +118,7 @@ def test_transition_with_another_version_is_refused(
         ("metadata_change", ["processing", "processing_failed", "rolling_back", "rolled_back"]),
         ("delete", ["rolling_back", "needs_intervention"]),
         ("download", ["completed"]),
+        ("download", ["failed"]),
         ("metadata_query", ["failed"]),
         ("source_listing", ["needs_intervention"]),
     ],

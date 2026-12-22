@@ -24,7 +24,11 @@ class FakeWrapper:
         self.locks: dict[str, str] = {}
         # Имена файлов, которые уже лежат в хранилище: (источник через «/», имя).
         self.index: set[tuple[str, str]] = set()
-        self.tokens: dict[str, list[str]] = {}
+        # Неизрасходованные токены операции, как их прислал примитив 9: строка — токен
+        # загрузки, объект `{"token", "file_id"}` — токен скачивания.
+        self.tokens: dict[str, list[str | dict]] = {}
+        # Израсходованные токены скачивания, передача по которым идет: токен — id операции.
+        self.downloads: dict[str, str] = {}
         self.steps: dict[str, list[dict]] = {}
         # Файлы хранилища, которые читает сервис доступа: путь — содержимое.
         self.files: dict[str, bytes] = {}
@@ -61,6 +65,8 @@ class FakeWrapper:
                 return self._replace_tokens(operation_id, body["tokens"])
             case "POST", ["tokens", "start-upload"]:
                 return self._start_upload(body)
+            case "POST", ["tokens", "start-download"]:
+                return self._start_download(body)
             case "GET", ["operations", operation_id] if operation_id in self.operations:
                 return httpx.Response(200, json=self.operations[operation_id])
             case "GET", ["operations", operation_id, "steps"] if operation_id in self.operations:
@@ -187,7 +193,7 @@ class FakeWrapper:
         limit = body["limit"]
         return httpx.Response(200, json={"entries": found[:limit], "more": len(found) > limit})
 
-    def _replace_tokens(self, operation_id: str, tokens: list[str]) -> httpx.Response:
+    def _replace_tokens(self, operation_id: str, tokens: list[str | dict]) -> httpx.Response:
         operation = self.operations.get(operation_id)
         if operation is None:
             return httpx.Response(404, json={"code": "not_found"})
@@ -206,10 +212,52 @@ class FakeWrapper:
         # Отказ токен не расходует: он остается до отката операции.
         if operation["state"] != "created":
             return _refused("state_mismatch", operation)
+        if self._limit_reached(operation, body.get("limit")):
+            return _refused("transfer_limit_reached", operation)
         self.tokens[operation_id].remove(body["token"])
         _move(operation, "uploading")
         operation["deadline"] = body["deadline"]
         return httpx.Response(200, json=operation)
+
+    def _start_download(self, body: dict) -> httpx.Response:
+        """Примитив 12. Отказ токен не расходует."""
+        found = next(
+            (
+                (key, item)
+                for key, tokens in self.tokens.items()
+                for item in tokens
+                if isinstance(item, dict) and item["token"] == body["token"]
+            ),
+            None,
+        )
+        if found is None:
+            return _refused("token_not_found", None)
+        operation_id, item = found
+        operation = self.operations[operation_id]
+        if operation["state"] != "created":
+            return _refused("state_mismatch", operation)
+        entry = next((e for e in self.index_entries if e["file_id"] == item["file_id"]), None)
+        if entry is None:
+            return _refused("file_not_found", operation)
+        if item["file_id"] in self.locks:
+            return _refused("file_locked", operation)
+        if self._limit_reached(operation, body["limit"]):
+            return _refused("transfer_limit_reached", operation)
+        self.tokens[operation_id].remove(item)
+        self.downloads[body["token"]] = operation_id
+        started = {"operation": operation, "file_id": item["file_id"]}
+        return httpx.Response(200, json=started | {"file_path": entry["file_path"]})
+
+    def _limit_reached(self, operation: dict, limit: int | None) -> bool:
+        """Идут ли у сервиса-пользователя операции уже `limit` передач: загрузки в `uploading`
+        и израсходованные токены скачивания."""
+        if limit is None:
+            return False
+        client = operation["client_id"]
+        mine = {key for key, o in self.operations.items() if o["client_id"] == client}
+        uploads = sum(1 for key in mine if self.operations[key]["state"] == "uploading")
+        downloads = sum(1 for key in self.downloads.values() if key in mine)
+        return uploads + downloads >= limit
 
     def _add_step(self, operation_id: str, body: dict) -> httpx.Response:
         operation = self.operations[operation_id]
@@ -240,8 +288,8 @@ class FakeWrapper:
         return httpx.Response(200, json=operation)
 
     def _finish(self, operation_id: str, action: str, body: dict) -> httpx.Response:
-        """Примитивы 5 и 6: перевод со снятием резервирований и блокировок, откат еще и
-        аннулирует токены."""
+        """Примитивы 5 и 6: перевод со снятием резервирований и блокировок и аннулированием
+        токенов, в том числе израсходованных токенов скачивания."""
         operation = self.operations[operation_id]
         if operation["state"] != body["expected_state"]:
             return _refused("state_mismatch", operation)
@@ -249,8 +297,8 @@ class FakeWrapper:
             return _refused("version_mismatch", operation)
         self.reservations = {k: v for k, v in self.reservations.items() if v != operation_id}
         self.locks = {k: v for k, v in self.locks.items() if v != operation_id}
-        if action == "roll-back":
-            self.tokens.pop(operation_id, None)
+        self.tokens.pop(operation_id, None)
+        self.downloads = {k: v for k, v in self.downloads.items() if v != operation_id}
         _move(operation, "completed" if action == "complete" else "rolled_back")
         return httpx.Response(200, json=operation)
 

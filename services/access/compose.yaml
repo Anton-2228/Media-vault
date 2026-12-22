@@ -4,6 +4,7 @@ x-access-environment: &access-environment
   # Ключ по умолчанию годится только для разработки: в рабочем окружении он приходит из Secret.
   ACCESS_TOKEN_KEY: ${ACCESS_TOKEN_KEY:-media-vault-access-dev-token-signing-key}
   ACCESS_UPLOAD_URL: ${ACCESS_UPLOAD_URL:-https://127.0.0.1:8443/transfers/upload}
+  ACCESS_DOWNLOAD_URL: ${ACCESS_DOWNLOAD_URL:-https://127.0.0.1:8443/transfers/download}
   ACCESS_KAFKA_BOOTSTRAP_SERVERS: ${ACCESS_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
   # Тот же предел, что у брокера (KAFKA_MESSAGE_MAX_BYTES).
   ACCESS_KAFKA_MAX_MESSAGE_BYTES: ${ACCESS_KAFKA_MAX_MESSAGE_BYTES:-16777216}

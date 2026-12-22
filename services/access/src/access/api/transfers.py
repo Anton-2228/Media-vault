@@ -35,6 +35,22 @@ def check_upload_token(
     )
 
 
+@router.get("/ext-authz/transfers/download")
+def check_download_token(
+    transfers: TransfersDependency, x_transfer_token: Annotated[str | None, Header()] = None
+) -> Response:
+    started = transfers.start_download(x_transfer_token)
+    return Response(
+        headers={
+            "X-Operation-Id": str(started.operation.id),
+            "X-Transfer-Action": "download",
+            "X-Transfer-Path": quote(started.file_path),
+            # По нему обертка отмечает конец передачи и сообщает, о каком файле результат.
+            "X-Transfer-File-Id": str(started.file_id),
+        }
+    )
+
+
 class TransferResultMessage(BaseModel):
     action: Literal["upload"]  # скачивание добавит шаг 3.2
     result: TransferResult

@@ -12,7 +12,6 @@ _MUTATING = frozenset(type for type in T if type.mutating)
 _WITH_TRANSFER = frozenset({T.UPLOAD, T.REPLACE})
 _INSTANT = frozenset({T.METADATA_CHANGE, T.DELETE})
 _READS = frozenset({T.DOWNLOAD, T.METADATA_QUERY, T.SOURCE_LISTING})
-_SYNCHRONOUS_READS = frozenset({T.METADATA_QUERY, T.SOURCE_LISTING})
 
 FINAL_STATES = frozenset({S.COMPLETED, S.ROLLED_BACK, S.FAILED})
 
@@ -22,7 +21,8 @@ ALLOWED_TRANSITIONS: dict[tuple[S, S], frozenset[T]] = {
     # По крайнему сроку «создана»: изменяющие откатываются, скачивание завершается.
     (S.CREATED, S.ROLLING_BACK): _MUTATING,
     (S.CREATED, S.COMPLETED): _READS,
-    (S.CREATED, S.FAILED): _SYNCHRONOUS_READS,
+    # Чтение отклонено после создания операции или запрос, который его вел, оборвался.
+    (S.CREATED, S.FAILED): _READS,
     (S.UPLOADING, S.PROCESSING): _WITH_TRANSFER,
     (S.UPLOADING, S.ROLLING_BACK): _WITH_TRANSFER,
     (S.PROCESSING, S.PROCESSED): _MUTATING,

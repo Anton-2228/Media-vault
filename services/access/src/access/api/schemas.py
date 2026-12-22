@@ -33,6 +33,19 @@ class UploadResponse(BaseModel):
     expires_at: datetime | None
 
 
+class DownloadFile(BaseModel):
+    file_id: UUID
+    download_token: str
+    download_url: str
+
+
+class DownloadResponse(BaseModel):
+    operation_id: UUID
+    files: list[DownloadFile]
+    # ttl токенов — крайний срок операции в `created`.
+    expires_at: datetime
+
+
 class OperationResponse(BaseModel):
     operation_id: UUID
     type: str
