@@ -50,6 +50,13 @@ class FileInfo(BaseModel):
     sha256: str | None
 
 
+class IndexEntry(BaseModel):
+    """Индексная запись из поиска по индексу: только поля, которые нужны этому сервису."""
+
+    file_id: UUID
+    metadata_path: str
+
+
 class WrapperRefusedError(Exception):
     """Отказ примитива: операция не в ожидаемом состоянии или шаг с этим номером уже записан.
     Ничего не изменено."""
@@ -99,6 +106,14 @@ class WrapperClient(ABC):
     @abstractmethod
     def file_info(self, path: str, *, sha256: bool = False) -> FileInfo:
         """Есть ли файл, его размер и, по запросу, хеш. Хеш считается чтением всего файла."""
+
+    @abstractmethod
+    def read(self, path: str) -> bytes:
+        """Содержимое файла хранилища целиком. Файла нет — `StorageRefusedError`."""
+
+    @abstractmethod
+    def find_index_entry(self, file_id: UUID) -> IndexEntry | None:
+        """Индексная запись файла, `None` — файла в индексе нет."""
 
     @abstractmethod
     def move(
@@ -232,6 +247,14 @@ class HttpWrapperClient(WrapperClient):
     def file_info(self, path: str, *, sha256: bool = False) -> FileInfo:
         response = self._request("POST", "/storage/file-info", {"path": path, "sha256": sha256})
         return FileInfo.model_validate(response.json())
+
+    def read(self, path: str) -> bytes:
+        return self._request("POST", "/storage/read", {"path": path}).content
+
+    def find_index_entry(self, file_id: UUID) -> IndexEntry | None:
+        body = {"file_ids": [str(file_id)], "limit": 1}
+        entries = self._request("POST", "/index/search", body).json()["entries"]
+        return IndexEntry.model_validate(entries[0]) if entries else None
 
     def _file_action(
         self, operation_id: UUID, action: str, expected_state: str, step_number: int, **body: Any

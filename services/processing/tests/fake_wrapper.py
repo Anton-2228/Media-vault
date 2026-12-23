@@ -57,6 +57,13 @@ class FakeWrapper:
         match method, path:
             case "POST", ["storage", "file-info"]:
                 return self._file_info(body)
+            case "POST", ["storage", "read"]:
+                if body["path"] not in self.files:
+                    return _storage_refused("path_not_found")
+                return httpx.Response(200, content=self.files[body["path"]])
+            case "POST", ["index", "search"]:
+                found = [self.index[id] for id in body["file_ids"] if id in self.index]
+                return httpx.Response(200, json={"entries": found, "more": False})
             case _, ["operations", operation_id, *_] if operation_id not in self.operations:
                 return httpx.Response(404, json={"code": "not_found"})
             case "GET", ["operations", operation_id]:

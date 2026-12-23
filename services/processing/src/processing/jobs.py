@@ -1,4 +1,5 @@
-"""Выполнение заданий: обработка загрузки, откат шагов, очистка корзины.
+"""Выполнение заданий: обработка загрузки и изменения метаинформации, откат шагов, очистка
+корзины.
 
 Задание несет только id операции и состояние, все параметры берутся из операции. Правила —
 раздел «ОПЕРАЦИИ» спецификации: «Идемпотентность шагов», «Работа с кафкой в сервисе обработки
@@ -6,17 +7,18 @@
 перед действием смотрит фактическое состояние хранилища.
 """
 
+import json
 import logging
 import threading
 import time
 from collections.abc import Callable
 from datetime import timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeVar
 from uuid import UUID
 
 from processing.kafka import KafkaSendError, Producer
-from processing.metadata import file_path, index_entry, metadata_path, upload_json
+from processing.metadata import changed_json, file_path, index_entry, metadata_path, upload_json
 from processing.metrics import JOB_DURATION, LOST_FILES
 from processing.wrapper_client import (
     Operation,
@@ -30,6 +32,8 @@ from processing.wrapper_client import (
 logger = logging.getLogger(__name__)
 
 RESULT_FORMAT_VERSION = 1
+
+T = TypeVar("T")
 
 
 class StepType(StrEnum):
@@ -80,6 +84,12 @@ class _Revoked(Exception):
 
 def _temp_directory(operation_id: UUID) -> str:
     return f"temp/{operation_id}"
+
+
+def _trash_path(operation_id: UUID, path: str) -> str:
+    """Путь в корзине повторяет путь в хранилище: одноименные файлы разных источников не
+    сталкиваются."""
+    return f"trash/{operation_id}/{path}"
 
 
 class _Job:
@@ -168,6 +178,15 @@ class _Job:
 
     def write_json(self, path: str, content: dict[str, Any]) -> None:
         self._wrapper.write_json(self.operation.id, path=path, content=content, **self._action())
+
+    def from_json(self, path: str, derive: Callable[[dict[str, Any]], T]) -> T:
+        """Вывести из json хранилища. Json, который не разобрать или не той формы, — данные не
+        такие, каких ждет шаг."""
+        raw = self._wrapper.read(path)
+        try:
+            return derive(json.loads(raw))
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise StepError(f"{path} is not a metadata json: {error!r}") from error
 
     def delete_file(self, path: str) -> None:
         self._wrapper.delete_file(self.operation.id, path=path, **self._action())
@@ -282,9 +301,13 @@ class JobRunner:
 
     def _process(self, job: _Job, context: dict[str, Any]) -> Outcome:
         try:
-            if job.operation.type != "upload":
-                raise StepError(f"no processing for operation type {job.operation.type}")
-            steps = self._upload_steps(job)
+            match job.operation.type:
+                case "upload":
+                    steps = self._upload_steps(job)
+                case "metadata_change":
+                    steps = self._metadata_change_steps(job)
+                case other:
+                    raise StepError(f"no processing for operation type {other}")
             # Шаги сервиса обработки идут после шагов сервиса доступа: продолжаем с первого
             # незаписанного.
             done = sum(1 for step in job.steps if step.data["type"] != StepType.TRANSFER_RESULT)
@@ -321,6 +344,45 @@ class JobRunner:
             job.set_index_entry(data, entry, history)
 
         return [move, write_json, set_index_entry]
+
+    def _metadata_change_steps(self, job: _Job) -> list[Callable[[], None]]:
+        """Прежний json в корзину, новый json, индексная запись. Путь json — из индекса: файл
+        заблокирован, переместить его никто не может; дальше — из записанного шага. Новый json
+        выводится только из прежнего в корзине и операции, поэтому повтор пишет те же байты."""
+        operation = job.operation
+        file_id = UUID(operation.params["file_id"])
+
+        def changed(previous: dict[str, Any]) -> dict[str, Any]:
+            return changed_json(previous, operation)
+
+        def to_trash() -> None:
+            entry = self._wrapper.find_index_entry(file_id)
+            if entry is None:
+                raise StepError("file is not in the index")
+            trashed = _trash_path(operation.id, entry.metadata_path)
+            job.move(entry.metadata_path, trashed)
+            job.record({"type": StepType.MOVE, "source": entry.metadata_path, "target": trashed})
+
+        def trash_step() -> dict[str, Any]:
+            return next(step.data for step in job.steps if step.data["type"] == StepType.MOVE)
+
+        def write_json() -> None:
+            moved = trash_step()
+            job.write_json(moved["source"], job.from_json(moved["target"], changed))
+            job.record({"type": StepType.WRITE_JSON, "path": moved["source"]})
+
+        def set_index_entry() -> None:
+            previous = trash_step()["target"]
+            entry, history = job.from_json(previous, lambda content: index_entry(changed(content)))
+            data = {
+                "type": StepType.INDEX_ENTRY,
+                "action": "update",
+                "file_id": str(file_id),
+                "previous": previous,
+            }
+            job.set_index_entry(data, entry, history)
+
+        return [to_trash, write_json, set_index_entry]
 
     def _roll_back(self, job: _Job, context: dict[str, Any]) -> Outcome:
         undone = {step.data["step"] for step in job.steps if step.data["type"] == StepType.UNDO}
@@ -359,6 +421,10 @@ class JobRunner:
                 job.record(undo)
             case StepType.INDEX_ENTRY if data["action"] == "create":
                 job.delete_index_entry(undo, UUID(data["file_id"]))
+            case StepType.INDEX_ENTRY if data["action"] == "update":
+                # Запись задается заново по прежнему json из корзины вместе со всей историей.
+                entry, history = job.from_json(data["previous"], index_entry)
+                job.set_index_entry(undo, entry, history)
             case _:
                 raise StepError(f"step {number} cannot be undone: {data}")
 

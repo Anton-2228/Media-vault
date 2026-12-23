@@ -136,10 +136,20 @@ class Wrapper:
         assert response.status_code == 200, response.text
         return response.json()
 
-    def read_json(self, path: str) -> dict[str, Any]:
+    def read(self, path: str) -> bytes:
         response = self._http.post("/storage/read", json={"path": path})
         assert response.status_code == 200, response.text
-        return response.json()
+        return response.content
+
+    def read_json(self, path: str) -> dict[str, Any]:
+        return json.loads(self.read(path))
+
+    def index_entry(self, file_id: str) -> dict[str, Any] | None:
+        """Индексная запись файла из поиска по индексу, `None` — файла в индексе нет."""
+        response = self._http.post("/index/search", json={"file_ids": [file_id]})
+        assert response.status_code == 200, response.text
+        entries = response.json()["entries"]
+        return entries[0] if entries else None
 
     def conflicts(self, file_id: str, source: list[str], name: str) -> dict[str, list]:
         """Конфликты, с которыми обертка отказала бы операции над этим файлом и именем.
