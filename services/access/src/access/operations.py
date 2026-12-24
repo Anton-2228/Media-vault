@@ -13,12 +13,14 @@ from uuid import UUID, uuid4
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 from access import naming
-from access.metadata import storable, text
-from access.owner import OwnerActions
+from access.metadata import Extension, storable, text
+from access.owner import FILE_REJECTED_STEP, OwnerActions
 from access.policy import AccessPolicy
 from access.tokens import TokenSigner
 from access.wrapper_client import (
+    Conflicts,
     FileName,
+    IndexSearch,
     Operation,
     OperationNotFoundError,
     OperationState,
@@ -42,18 +44,33 @@ class Client:
 _SENT_FIELDS = {"source", "name", "keep_name", "size", "sha256", "metadata"}
 
 
-class UploadRequest(BaseModel):
-    """Запрос создания загрузки. Источник и имя проверены и приведены к NFC."""
+# Состояния после ошибки: в операции может быть причина отказа.
+_FAILED_STATES = {
+    OperationState.PROCESSING_FAILED,
+    OperationState.ROLLING_BACK,
+    OperationState.STEPS_ROLLED_BACK,
+    OperationState.ROLLED_BACK,
+    OperationState.NEEDS_INTERVENTION,
+}
+
+
+class _TransferRequest(BaseModel):
+    """Общее у операций, которые ждут файл: загрузки и подмены."""
 
     operation_id: UUID
+    size: int = Field(ge=0)
+    sha256: Annotated[str, Field(pattern="^[0-9a-fA-F]{64}$"), AfterValidator(str.lower)]
+    # Поля пространства сервиса-пользователя в разделе custom. Массив, скаляр и значения, которые
+    # нельзя сохранить без потерь, — 422.
+    metadata: Annotated[dict[str, Any], AfterValidator(storable)] = {}
+
+
+class UploadRequest(_TransferRequest):
+    """Запрос создания загрузки. Источник и имя проверены и приведены к NFC."""
+
     source: Annotated[list[str], AfterValidator(naming.source)]
     name: Annotated[str, AfterValidator(naming.file_name)]
     keep_name: bool
-    size: int = Field(ge=0)
-    sha256: Annotated[str, Field(pattern="^[0-9a-fA-F]{64}$"), AfterValidator(str.lower)]
-    # Становится пространством сервиса-пользователя в разделе custom. Массив, скаляр и значения,
-    # которые нельзя сохранить без потерь, — 422.
-    metadata: Annotated[dict[str, Any], AfterValidator(storable)] = {}
 
     @model_validator(mode="after")
     def fits_storage_path(self) -> Self:
@@ -66,6 +83,16 @@ class UploadRequest(BaseModel):
         if self.keep_name:
             return self.name
         return naming.file_name(naming.uuid_name(file_id, self.name))
+
+
+class ReplacementRequest(_TransferRequest):
+    """Запрос создания подмены. Имя, источник и расширение файла подмена не меняет."""
+
+    file_id: UUID
+    # Расширение нового файла, если известно: другое, чем у подменяемого, отклоняется до передачи.
+    # Тип проверяет по содержимому сервис обработки. Если содержимое тип не доказывает, без
+    # расширения он подмену отклонит.
+    extension: Extension | None = None
 
 
 class MetadataChangeRequest(BaseModel):
@@ -89,6 +116,8 @@ class MetadataChangeRequest(BaseModel):
 
 @dataclass(frozen=True)
 class Upload:
+    """Операция, которая ждет файл: загрузка или подмена."""
+
     operation: Operation
     created: bool
     # Нет, если операция уже не в «создана»: токен выдается только операции, ждущей загрузку.
@@ -172,8 +201,58 @@ class OperationsService:
 
         if not created and not _same(operation, OperationType.UPLOAD, sent):
             raise _rejected("params_mismatch", context)
+        return self._with_token(operation, created, context)
+
+    def create_replacement(self, client: Client, request: ReplacementRequest) -> Upload:
+        """Создать подмену файла. Дальше она идет путем загрузки: тот же токен и та же передача."""
+        context = {"operation_id": request.operation_id, "client_id": client.id}
+        if request.size > self._max_file_size:
+            raise _rejected("file_too_large", context)
+        if not self._policy.allows(client.id, OperationType.REPLACE, (request.file_id,)):
+            raise _rejected("forbidden", context)
+
+        sent = request.model_dump(mode="json", exclude={"operation_id"})
+        found = self._wrapper.search_index(IndexSearch(file_ids=[request.file_id], limit=1))
+        if found.entries:
+            # Имя и расширение файла не меняет ни одна операция, поэтому их можно прочитать до
+            # блокировки. Что файл еще есть, проверяет примитив создания в своей транзакции.
+            [entry] = found.entries
+            extension = request.extension
+            if extension is not None and extension.lower() != entry.extension.lower():
+                raise _rejected("extension_mismatch", context, {"extension": entry.extension})
+            try:
+                operation, created = self._wrapper.create_operation(
+                    operation_id=request.operation_id,
+                    type=OperationType.REPLACE,
+                    # Перемещение в Seafile имя не меняет: файл сразу носит имя подменяемого.
+                    params=sent | {"temp_path": f"temp/{request.operation_id}/{entry.name}"},
+                    client_id=client.id,
+                    client_name=client.name,
+                    deadline=datetime.now(UTC) + self._upload_token_ttl,
+                    lock_existing_files=[request.file_id],
+                )
+            except WrapperRefusedError as refusal:
+                raise _creation_refused(refusal, context) from refusal
+        else:
+            # Новую операцию без файла не создать, но файл могли удалить после подмены, и тогда
+            # это повтор ее создания.
+            try:
+                operation, created = self.get(client, request.operation_id), False
+            except OperationNotFoundError:
+                conflicts = Conflicts(files_not_found=[request.file_id])
+                details = {"conflicts": conflicts.model_dump(mode="json")}
+                raise _rejected("conflicts", context, details) from None
+
+        if not created and not _same(operation, OperationType.REPLACE, sent):
+            raise _rejected("params_mismatch", context)
+        return self._with_token(operation, created, context)
+
+    def _with_token(self, operation: Operation, created: bool, context: dict[str, Any]) -> Upload:
+        """Выдать токен операции, которая ждет файл. Если она уже ушла из «создана», токена нет."""
         if operation.state != OperationState.CREATED:
-            logger.info("upload creation repeated, operation has moved on", extra=context)
+            logger.info(
+                f"{operation.type} creation repeated, operation has moved on", extra=context
+            )
             return Upload(operation, created, None)
 
         # Повтор выдает токен заново, прежний аннулируется. Крайний срок не меняется, иначе
@@ -184,8 +263,8 @@ class OperationsService:
         except WrapperRefusedError as refusal:
             logger.info("operation left created before token was issued", extra=context)
             return Upload(refusal.operation or operation, created, None)
-        message = "upload operation created" if created else "upload creation repeated"
-        logger.info(message, extra=context)
+        message = "operation created" if created else "creation repeated"
+        logger.info(f"{operation.type} {message}", extra=context)
         return Upload(operation, created, token)
 
     def create_metadata_change(
@@ -234,6 +313,16 @@ class OperationsService:
         if operation.client_id != client.id:
             raise OperationNotFoundError(operation_id)
         return operation
+
+    def failure(self, operation: Operation) -> dict[str, Any] | None:
+        """Почему сервис обработки отклонил файл операции: код и подробности. `None` — операция
+        не откатывалась или причина не в присланном файле."""
+        if operation.state not in _FAILED_STATES:
+            return None
+        for step in self._wrapper.list_steps(operation.id):
+            if step.data.get("type") == FILE_REJECTED_STEP:
+                return {key: value for key, value in step.data.items() if key != "type"}
+        return None
 
 
 def _same(operation: Operation, type: OperationType, sent: dict[str, Any]) -> bool:

@@ -21,6 +21,8 @@ def stored(wrapper: FakeWrapper, name: str = "фото.jpg") -> str:
     wrapper.index_entries.append(
         {
             "file_id": file_id,
+            "name": name,
+            "extension": name.rpartition(".")[2],
             "metadata_path": f"metadata/telegram/чат/{name}.json",
             "file_path": f"file_storage/telegram/чат/{name}",
             "sha256": SHA256.lower(),

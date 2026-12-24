@@ -39,6 +39,8 @@ def indexed(wrapper: FakeWrapper, name: str, added_at: str = ADDED_AT) -> str:
     wrapper.index_entries.append(
         {
             "file_id": file_id,
+            "name": name,
+            "extension": name.rpartition(".")[2],
             "metadata_path": json_path(name),
             "sha256": SHA256,
             "added_at": added_at,

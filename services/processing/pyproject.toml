@@ -8,8 +8,12 @@ dependencies = [
     "confluent-kafka>=2.16.2",
     "fastapi>=0.168.0",
     "httpx2>=2.18.1",
+    "pillow>=13.0.0",
+    "pillow-heif>=1.9.0",
     "prometheus-client>=0.26.0",
     "pydantic-settings>=2.16.4",
+    "pypdf>=7.4.2",
+    "python-magic>=0.4.27",
     "uvicorn>=0.56.0",
 ]
 

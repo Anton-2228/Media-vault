@@ -16,9 +16,10 @@ from access.api.schemas import (
     DownloadResponse,
     IssuedIdResponse,
     OperationResponse,
+    OperationStatusResponse,
     UploadResponse,
 )
-from access.operations import MetadataChangeRequest, UploadRequest
+from access.operations import MetadataChangeRequest, ReplacementRequest, Upload, UploadRequest
 from access.queries import (
     DownloadRequest,
     MetadataPage,
@@ -26,6 +27,7 @@ from access.queries import (
     SourceListingPage,
     SourceListingRequest,
 )
+from access.settings import Settings
 
 router = APIRouter()
 
@@ -44,7 +46,21 @@ def create_upload(
     settings: SettingsDependency,
     response: Response,
 ) -> UploadResponse:
-    upload = service.create_upload(client, body)
+    return _upload_response(service.create_upload(client, body), settings, response)
+
+
+@router.post("/replacements")
+def create_replacement(
+    body: ReplacementRequest,
+    client: ClientDependency,
+    service: ServiceDependency,
+    settings: SettingsDependency,
+    response: Response,
+) -> UploadResponse:
+    return _upload_response(service.create_replacement(client, body), settings, response)
+
+
+def _upload_response(upload: Upload, settings: Settings, response: Response) -> UploadResponse:
     if upload.created:
         response.status_code = status.HTTP_201_CREATED
     issued = upload.token is not None
@@ -106,6 +122,11 @@ def list_sources(
 @router.get("/operations/{operation_id}")
 def get_operation(
     operation_id: UUID, client: ClientDependency, service: ServiceDependency
-) -> OperationResponse:
+) -> OperationStatusResponse:
     operation = service.get(client, operation_id)
-    return OperationResponse(operation_id=operation.id, type=operation.type, state=operation.state)
+    return OperationStatusResponse(
+        operation_id=operation.id,
+        type=operation.type,
+        state=operation.state,
+        failure=service.failure(operation),
+    )

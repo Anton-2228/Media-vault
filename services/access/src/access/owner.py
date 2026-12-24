@@ -35,6 +35,8 @@ EVENT_FORMAT_VERSION = 1
 TRANSFER_STEP = "transfer_result"
 # Шаг отказа скачивания: каких из запрошенных файлов нет в индексе.
 FILES_NOT_FOUND_STEP = "files_not_found"
+# Шаг сервиса обработки: присланный файл отклонен, в данных — причина.
+FILE_REJECTED_STEP = "rejected"
 
 
 class TransferResult(StrEnum):
@@ -45,6 +47,7 @@ class TransferResult(StrEnum):
 # Тип изменения в событии по типу операции: те же значения, что `change_type` в истории json.
 _CHANGE_TYPES = {
     OperationType.UPLOAD: "added",
+    OperationType.REPLACE: "replaced",
     OperationType.METADATA_CHANGE: "metadata_changed",
 }
 

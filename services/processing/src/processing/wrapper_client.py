@@ -5,6 +5,8 @@
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import closing
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -54,6 +56,8 @@ class IndexEntry(BaseModel):
     """Индексная запись из поиска по индексу: только поля, которые нужны этому сервису."""
 
     file_id: UUID
+    extension: str
+    file_path: str
     metadata_path: str
 
 
@@ -110,6 +114,14 @@ class WrapperClient(ABC):
     @abstractmethod
     def read(self, path: str) -> bytes:
         """Содержимое файла хранилища целиком. Файла нет — `StorageRefusedError`."""
+
+    @abstractmethod
+    def iter_content(self, path: str) -> Iterator[bytes]:
+        """Содержимое файла частями. Файла нет — `StorageRefusedError`."""
+
+    @abstractmethod
+    def read_head(self, path: str, size: int) -> bytes:
+        """Первые `size` байт файла, остальное не передается. Файла нет — `StorageRefusedError`."""
 
     @abstractmethod
     def find_index_entry(self, file_id: UUID) -> IndexEntry | None:
@@ -192,6 +204,10 @@ class HttpWrapperClient(WrapperClient):
             response = self._client.request(method, url, json=body)
         except httpx.TransportError as error:
             raise WrapperUnavailableError(f"wrapper is unreachable: {error}") from error
+        self._check(response, url)
+        return response
+
+    def _check(self, response: httpx.Response, url: str) -> None:
         if response.status_code in self._UNAVAILABLE_STATUSES:
             raise WrapperUnavailableError(f"wrapper answered {response.status_code}")
         if response.status_code == 404:
@@ -204,7 +220,6 @@ class HttpWrapperClient(WrapperClient):
                     raise StorageRefusedError(reason)
         # Остальные ответы, кроме успешных, — ошибка в коде вызывающего.
         response.raise_for_status()
-        return response
 
     @staticmethod
     def _step(number: int, expected_state: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -250,6 +265,26 @@ class HttpWrapperClient(WrapperClient):
 
     def read(self, path: str) -> bytes:
         return self._request("POST", "/storage/read", {"path": path}).content
+
+    def iter_content(self, path: str) -> Iterator[bytes]:
+        url = "/storage/read"
+        try:
+            with self._client.stream("POST", url, json={"path": path}) as response:
+                if not response.is_success:
+                    response.read()
+                    self._check(response, url)
+                yield from response.iter_bytes()
+        except httpx.TransportError as error:
+            raise WrapperUnavailableError(f"wrapper is unreachable: {error}") from error
+
+    def read_head(self, path: str, size: int) -> bytes:
+        head = b""
+        with closing(self.iter_content(path)) as chunks:
+            for chunk in chunks:
+                head += chunk
+                if len(head) >= size:
+                    break
+        return head[:size]
 
     def find_index_entry(self, file_id: UUID) -> IndexEntry | None:
         body = {"file_ids": [str(file_id)], "limit": 1}

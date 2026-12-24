@@ -2,6 +2,10 @@
 сможет отдать (раздел «ИНДЕКС МЕТАИНФОРМАЦИИ» спецификации)."""
 
 import math
+import unicodedata
+from typing import Annotated
+
+from pydantic import AfterValidator
 
 # Сам объект — первый уровень. Pydantic не отдает ответ глубже 255 уровней, а операция, событие и
 # ответ на запрос метаинформации добавляют к вложенности объекта свою.
@@ -18,6 +22,14 @@ def text(value: str) -> str:
     except UnicodeEncodeError:
         raise ValueError("must not contain unpaired surrogates") from None
     return value
+
+
+# Расширение файла без точки, приведенное к NFC. Пустая строка — файл без расширения.
+Extension = Annotated[
+    str,
+    AfterValidator(text),
+    AfterValidator(lambda value: unicodedata.normalize("NFC", value)),
+]
 
 
 def storable[T](value: T, level: int = 1) -> T:

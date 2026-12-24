@@ -77,15 +77,36 @@ def changed_json(previous: dict[str, Any], operation: Operation) -> dict[str, An
     считается измененным. Порядок ключей сохраняется, новые идут в конец."""
     content = copy.deepcopy(previous)
     params = operation.params
+    _change_namespace(content, operation, params["update"], params["delete"])
+    _add_history(content, operation, ChangeType.METADATA_CHANGED)
+    return content
+
+
+def replaced_json(previous: dict[str, Any], operation: Operation) -> dict[str, Any]:
+    """Json после подмены файла: новые размер, хеш и запись истории. Новая пользовательская
+    метаинформация, если она прислана, применяется к пространству выполнившего подмену, как при
+    изменении метаинформации. Выводится только из прежнего json и операции, как `changed_json`."""
+    content = copy.deepcopy(previous)
+    params = operation.params
+    content["system"] |= {"size": params["size"], "sha256": params["sha256"]}
+    if params["metadata"]:
+        _change_namespace(content, operation, params["metadata"], [])
+    _add_history(content, operation, ChangeType.REPLACED)
+    return content
+
+
+def _change_namespace(
+    content: dict[str, Any], operation: Operation, update: dict[str, Any], delete: list[str]
+) -> None:
     at = operation.state_changed_at.isoformat()
     client_id = str(operation.client_id)
     custom, authorship = content["custom"], content["system"]["custom_authorship"]
     namespace = custom.get(client_id, {})
     keys = authorship.get(client_id, {}).get("keys", {})
-    for key in params["delete"]:
+    for key in delete:
         namespace.pop(key, None)
         keys.pop(key, None)
-    for key, value in params["update"].items():
+    for key, value in update.items():
         namespace[key] = value
         keys[key] = {"added_at": keys.get(key, {}).get("added_at", at), "modified_at": at}
     if namespace:
@@ -94,16 +115,18 @@ def changed_json(previous: dict[str, Any], operation: Operation) -> dict[str, An
     else:
         custom.pop(client_id, None)
         authorship.pop(client_id, None)
+
+
+def _add_history(content: dict[str, Any], operation: Operation, change_type: ChangeType) -> None:
     content["system"]["history"].append(
         {
             "operation_id": str(operation.id),
-            "change_type": ChangeType.METADATA_CHANGED,
-            "client_id": client_id,
+            "change_type": change_type,
+            "client_id": str(operation.client_id),
             "client_name": operation.client_name,
-            "changed_at": at,
+            "changed_at": operation.state_changed_at.isoformat(),
         }
     )
-    return content
 
 
 def index_entry(content: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:

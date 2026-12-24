@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 from urllib.parse import unquote
 from uuid import UUID
 
@@ -50,3 +51,8 @@ class OperationResponse(BaseModel):
     operation_id: UUID
     type: str
     state: str
+
+
+class OperationStatusResponse(OperationResponse):
+    # Почему операция откачена, если причина в присланном файле: `code` и подробности.
+    failure: dict[str, Any] | None

@@ -4,6 +4,7 @@ import httpx2 as httpx
 import uvicorn
 
 from processing.consumer import JobConsumer
+from processing.content_type import require_tools
 from processing.jobs import JobRunner
 from processing.kafka import KafkaProducer
 from processing.logs import configure_logging
@@ -13,6 +14,7 @@ from processing.wrapper_client import HttpWrapperClient
 
 settings = Settings()
 configure_logging(settings.log_level)
+require_tools()
 # Хеш большого файла обертка считает чтением всего файла: ответа ждем до конца задания.
 timeout = httpx.Timeout(10, read=settings.max_job_duration)
 wrapper = HttpWrapperClient(httpx.Client(base_url=settings.wrapper_url, timeout=timeout))

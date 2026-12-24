@@ -311,6 +311,7 @@ def test_operation_state_is_visible_only_to_its_client(client: TestClient):
         "operation_id": body["operation_id"],
         "type": "upload",
         "state": "created",
+        "failure": None,
     }
     assert client.get(path, headers=client_headers(str(uuid.uuid4()))).status_code == 404
     assert client.get(f"/operations/{uuid.uuid4()}").status_code == 404

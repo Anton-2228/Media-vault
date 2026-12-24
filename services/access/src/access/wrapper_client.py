@@ -17,6 +17,7 @@ from pydantic import AwareDatetime, BaseModel
 
 class OperationType(StrEnum):
     UPLOAD = "upload"  # остальные типы добавят шаги, которые их создают
+    REPLACE = "replace"
     METADATA_CHANGE = "metadata_change"
     DOWNLOAD = "download"
     METADATA_QUERY = "metadata_query"
@@ -114,6 +115,8 @@ class IndexEntry(BaseModel):
     """Индексная запись в ответе поиска: только поля, которые нужны сервису доступа."""
 
     file_id: UUID
+    name: str
+    extension: str
     metadata_path: str
     sha256: str
     added_at: AwareDatetime

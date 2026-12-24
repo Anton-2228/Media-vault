@@ -1,12 +1,12 @@
-"""Json после изменения метаинформации: только пространство создавшего операцию, авторство его
-ключей и новая запись истории."""
+"""Json после изменения метаинформации и подмены: только пространство создавшего операцию,
+авторство его ключей и новая запись истории, у подмены еще размер и хеш."""
 
 import copy
 import json
 import uuid
 from datetime import UTC, datetime
 
-from processing.metadata import changed_json
+from processing.metadata import changed_json, replaced_json
 from processing.wrapper_client import Operation
 
 ME, OTHER = str(uuid.uuid4()), str(uuid.uuid4())
@@ -114,3 +114,52 @@ def test_same_previous_json_and_operation_give_the_same_bytes_and_the_input_is_u
 
     assert json.dumps(first, ensure_ascii=False) == json.dumps(second, ensure_ascii=False)
     assert before == kept
+
+
+def replacement(metadata: dict | None = None) -> Operation:
+    params = {"file_id": str(uuid.uuid4()), "extension": "jpg", "size": 7, "sha256": "cd" * 32}
+    operation = change()
+    operation.type, operation.params = "replace", params | {"metadata": metadata or {}}
+    return operation
+
+
+def test_replacement_changes_only_size_hash_and_history():
+    before = previous({"a": 1})
+    before["system"] |= {
+        "name": "фото.jpg",
+        "extension": "jpg",
+        "size": 3,
+        "sha256": "ab" * 32,
+        "source": ["telegram"],
+        "added_at": ADDED,
+        "added_by": {"client_id": OTHER, "client_name": "Другой"},
+    }
+    kept = copy.deepcopy(before)
+    operation = replacement()
+
+    after = replaced_json(before, operation)
+
+    record = {
+        "operation_id": str(operation.id),
+        "change_type": "replaced",
+        "client_id": ME,
+        "client_name": "Новое название",
+        "changed_at": AT,
+    }
+    # Без новой метаинформации пространства и авторство, в том числе название, не тронуты.
+    expected = copy.deepcopy(kept)
+    expected["system"] |= {"size": 7, "sha256": "cd" * 32}
+    expected["system"]["history"].append(record)
+    assert after == expected
+    assert before == kept
+
+
+def test_replacement_metadata_is_applied_to_the_own_namespace_like_a_metadata_change():
+    before = previous({"a": 1, "b": 2})
+
+    after = replaced_json(before, replacement({"b": 3, "c": 4}))
+
+    changed = changed_json(before, change(update={"b": 3, "c": 4}))
+    assert after["custom"] == {OTHER: {"caption": "чужое"}, ME: {"a": 1, "b": 3, "c": 4}}
+    assert after["custom"] == changed["custom"]
+    assert after["system"]["custom_authorship"] == changed["system"]["custom_authorship"]

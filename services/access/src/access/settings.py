@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     upload_url: str = "https://127.0.0.1:8443/transfers/upload"
     # Срок годности выданного id изменяющей операции.
     issued_id_ttl: int = 600
-    # ttl одноразового токена загрузки. Он же крайний срок состояния «создана» у загрузки.
+    # ttl одноразового токена загрузки. Он же крайний срок «создана» у загрузки и подмены.
     upload_token_ttl: int = 600
     # Адрес gateway, по которому сервис-пользователь скачивает файл.
     download_url: str = "https://127.0.0.1:8443/transfers/download"

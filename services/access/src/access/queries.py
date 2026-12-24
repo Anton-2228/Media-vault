@@ -9,7 +9,6 @@ Id такой операции назначает сервис доступа, �
 
 import json
 import logging
-import unicodedata
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
@@ -22,7 +21,7 @@ from uuid import UUID, uuid4
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field
 
 from access import naming
-from access.metadata import text
+from access.metadata import Extension
 from access.metrics import METADATA_DIVERGENCES
 from access.operations import Client, RejectedError
 from access.owner import FILES_NOT_FOUND_STEP
@@ -76,14 +75,7 @@ class Filters(BaseModel):
     # Подходят файлы источника и всех его подисточников.
     source: SourceElements | None = None
     # Тип файла — расширение без точки, без учета регистра.
-    extension: (
-        Annotated[
-            str,
-            AfterValidator(text),
-            AfterValidator(lambda value: unicodedata.normalize("NFC", value)),
-        ]
-        | None
-    ) = None
+    extension: Extension | None = None
 
 
 class MetadataQueryRequest(BaseModel):
