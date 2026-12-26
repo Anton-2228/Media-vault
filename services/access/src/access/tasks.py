@@ -33,8 +33,13 @@ logger = logging.getLogger(__name__)
 # Своя очередь в общем Redis: задачи сервиса не видны другим сервисам.
 QUEUE = "access"
 
-# Изменяющие операции: по крайнему сроку они откатываются. Удаление добавит шаг 4.3.
-_MUTATING_TYPES = [OperationType.UPLOAD, OperationType.REPLACE, OperationType.METADATA_CHANGE]
+# Изменяющие операции: по крайнему сроку они откатываются.
+_MUTATING_TYPES = [
+    OperationType.UPLOAD,
+    OperationType.REPLACE,
+    OperationType.METADATA_CHANGE,
+    OperationType.DELETE,
+]
 # Чтения, которые выполняются внутри запроса: по крайнему сроку они переводятся в «ошибка».
 _SYNCHRONOUS_READS = [OperationType.METADATA_QUERY, OperationType.SOURCE_LISTING]
 

@@ -19,7 +19,13 @@ from access.api.schemas import (
     OperationStatusResponse,
     UploadResponse,
 )
-from access.operations import MetadataChangeRequest, ReplacementRequest, Upload, UploadRequest
+from access.operations import (
+    DeletionRequest,
+    MetadataChangeRequest,
+    ReplacementRequest,
+    Upload,
+    UploadRequest,
+)
 from access.queries import (
     DownloadRequest,
     MetadataPage,
@@ -82,6 +88,19 @@ def create_metadata_change(
     response: Response,
 ) -> OperationResponse:
     operation, created = service.create_metadata_change(client, body)
+    if created:
+        response.status_code = status.HTTP_201_CREATED
+    return OperationResponse(operation_id=operation.id, type=operation.type, state=operation.state)
+
+
+@router.post("/deletions")
+def create_deletion(
+    body: DeletionRequest,
+    client: ClientDependency,
+    service: ServiceDependency,
+    response: Response,
+) -> OperationResponse:
+    operation, created = service.create_deletion(client, body)
     if created:
         response.status_code = status.HTTP_201_CREATED
     return OperationResponse(operation_id=operation.id, type=operation.type, state=operation.state)

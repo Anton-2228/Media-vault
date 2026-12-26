@@ -132,7 +132,16 @@ def _flush_to_disk(file: IO[bytes]) -> None:
     os.fsync(file.fileno())
 
 
+def _remove_empty_directories(path: Path) -> None:
+    """Убрать директорию, которая осталась от источника без файлов, вместе с пустыми вложенными.
+    `os.rmdir` удаляет только пустую, поэтому файлы и директории с ними не затрагиваются."""
+    for directory, _, _ in os.walk(path, topdown=False):
+        with contextlib.suppress(OSError):
+            os.rmdir(directory)
+
+
 def _replace(partial: Path, target: Path) -> None:
+    _remove_empty_directories(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     os.replace(partial, target)
 
@@ -143,6 +152,7 @@ def _move(source: Path, target: Path) -> None:
     # Проверка и переименование не атомарны, и os.rename молча заменил бы файл, появившийся
     # между ними. Чужой файл там появиться не может: имя зарезервировано, файл заблокирован.
     # Второй исполнитель того же шага упрется в уже перемещенный source.
+    _remove_empty_directories(target)
     if target.exists():
         raise FileExistsError(target)
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -51,6 +51,8 @@ class CreateOperationRequest(BaseModel):
     reserve_names: list[FileName] = []
     lock_new_files: list[UUID] = []
     lock_existing_files: list[UUID] = []
+    # Зарезервировать и имена файлов из `lock_existing_files`, как они записаны в индексе.
+    reserve_existing_names: bool = False
 
 
 class IssueIdRequest(BaseModel):

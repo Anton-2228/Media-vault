@@ -37,6 +37,8 @@ TRANSFER_STEP = "transfer_result"
 FILES_NOT_FOUND_STEP = "files_not_found"
 # Шаг сервиса обработки: присланный файл отклонен, в данных — причина.
 FILE_REJECTED_STEP = "rejected"
+# Шаг сервиса обработки: индексная запись. У удаления `previous` — путь json файла в корзине.
+INDEX_ENTRY_STEP = "index_entry"
 
 
 class TransferResult(StrEnum):
@@ -44,11 +46,13 @@ class TransferResult(StrEnum):
     ABORTED = "aborted"
 
 
-# Тип изменения в событии по типу операции: те же значения, что `change_type` в истории json.
+# Тип изменения в событии по типу операции: те же значения, что `change_type` в истории json, а
+# `deleted` в истории не бывает.
 _CHANGE_TYPES = {
     OperationType.UPLOAD: "added",
     OperationType.REPLACE: "replaced",
     OperationType.METADATA_CHANGE: "metadata_changed",
+    OperationType.DELETE: "deleted",
 }
 
 
@@ -319,35 +323,49 @@ class OwnerActions:
         return True
 
     def _complete(self, operation: Operation) -> None:
-        """Строго по порядку: событие с подтверждением кафки, перевод в `completed`, задание на
-        очистку корзины. Упав до перевода, сервис опубликует событие повторно, а не потеряет."""
-        params = operation.params
-        event = {
-            "format_version": EVENT_FORMAT_VERSION,
-            "change_type": _CHANGE_TYPES[operation.type],
-            "file_id": params["file_id"],
-            "operation_id": str(operation.id),
-            "client_id": str(operation.client_id),
-            "client_name": operation.client_name,
-            "metadata": json.loads(self._wrapper.read(self._json_path(operation))),
-        }
-        self._producer.send(self._events_topic, operation.id, event)
+        """Строго по порядку: события с подтверждением кафки, перевод в `completed`, задание на
+        очистку корзины. Упав до перевода, сервис опубликует события повторно, а не потеряет."""
         context = {"operation_id": operation.id, "client_id": operation.client_id}
-        logger.info("change event published", extra=context | {"change_type": event["change_type"]})
+        change_type = _CHANGE_TYPES[operation.type]
+        for file_id, json_path in self._changed_files(operation).items():
+            event = {
+                "format_version": EVENT_FORMAT_VERSION,
+                "change_type": change_type,
+                "file_id": file_id,
+                "operation_id": str(operation.id),
+                "client_id": str(operation.client_id),
+                "client_name": operation.client_name,
+                "metadata": json.loads(self._wrapper.read(json_path)),
+            }
+            self._producer.send(self._events_topic, operation.id, event)
+            logger.info(
+                "change event published",
+                extra=context | {"change_type": change_type, "file_id": file_id},
+            )
         operation = self._wrapper.complete(operation)
         logger.info("operation completed, names and locks released", extra=context)
         self.send_job(operation)
 
-    def _json_path(self, operation: Operation) -> str:
-        """Путь json файла операции. Загрузка задала его сама, путь остальных берется из индекса:
-        файл заблокирован до завершения, поэтому переместить его никто не мог."""
+    def _changed_files(self, operation: Operation) -> dict[str, str]:
+        """Измененные операцией файлы и путь json каждого. Загрузка путь задала сама, удаленные json
+        лежат в корзине операции, путь остальных берется из индекса: файл заблокирован до
+        завершения, поэтому переместить его никто не мог."""
         params = operation.params
+        if operation.type == OperationType.DELETE:
+            trashed = {
+                step.data["file_id"]: step.data["previous"]
+                for step in self._wrapper.list_steps(operation.id)
+                if step.data.get("type") == INDEX_ENTRY_STEP
+            }
+            # По списку из операции: файл без шага — ошибка, а не потерянное событие.
+            return {file_id: trashed[file_id] for file_id in params["file_ids"]}
         if operation.type == OperationType.UPLOAD:
-            return "/".join(["metadata", *params["source"], f"{params['stored_name']}.json"])
+            name = f"{params['stored_name']}.json"
+            return {params["file_id"]: "/".join(["metadata", *params["source"], name])}
         [entry] = self._wrapper.search_index(
             IndexSearch(file_ids=[params["file_id"]], limit=1)
         ).entries
-        return entry.metadata_path
+        return {params["file_id"]: entry.metadata_path}
 
     def _release(self, operation: Operation) -> None:
         """Примитив 6: резервирования, блокировки и токены сняты, операция в `rolled_back`."""

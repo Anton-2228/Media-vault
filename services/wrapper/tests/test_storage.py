@@ -113,6 +113,35 @@ async def test_move_never_overwrites_the_target(storage: Storage):
     assert await content(storage, trash) == b"previous"
 
 
+@pytest.mark.parametrize("action", ["move", "write"])
+async def test_directory_without_files_gives_its_place_to_a_file(storage: Storage, action: str):
+    # От источников «a/2024» и «a/2024/05/01» остались только директории.
+    for path in ("file_storage/a/2024/x.jpg", "file_storage/a/2024/05/01/x.jpg"):
+        await storage.write(path, stream(b"deleted"))
+        await storage.move(path, f"trash/6f1c0b4e/{path}")
+
+    if action == "write":
+        await storage.write("file_storage/a/2024", stream(b"new"))
+    else:
+        await storage.write("temp/1/2024", stream(b"new"))
+        await storage.move("temp/1/2024", "file_storage/a/2024")
+
+    assert await content(storage, "file_storage/a/2024") == b"new"
+
+
+async def test_directory_with_a_file_deep_inside_is_never_removed(storage: Storage):
+    kept = "file_storage/a/2024/05/01/x.jpg"
+    await storage.write(kept, stream(b"kept"))
+    await storage.write("temp/1/2024", stream(b"new"))
+
+    target = "file_storage/a/2024"
+    assert await refusal(storage.move("temp/1/2024", target)) == StorageRefusal.PATH_EXISTS
+    assert await refusal(storage.write(target, stream(b"new"))) == StorageRefusal.INVALID_PATH
+
+    assert await content(storage, kept) == b"kept"
+    assert await content(storage, "temp/1/2024") == b"new"
+
+
 async def test_move_of_a_missing_file_is_refused(storage: Storage):
     target = "trash/6f1c0b4e-0000-4000-8000-000000000000/file_storage/photo.jpg"
 

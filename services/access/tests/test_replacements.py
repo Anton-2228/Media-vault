@@ -178,6 +178,7 @@ def test_repeat_after_the_file_was_deleted_returns_the_operation_only_to_its_cli
     client.post("/replacements", json=body)
     wrapper.operations[body["operation_id"]]["state"] = "completed"
     wrapper.index_entries.clear()
+    wrapper.locks.clear()
 
     repeated = client.post("/replacements", json=body)
     foreign = client.post("/replacements", json=body, headers=client_headers(str(uuid.uuid4())))

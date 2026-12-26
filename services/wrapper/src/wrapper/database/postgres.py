@@ -115,6 +115,7 @@ class PostgresDatabase(Database):
         reserve_names: Collection[FileName] = (),
         lock_new_files: Collection[UUID] = (),
         lock_existing_files: Collection[UUID] = (),
+        reserve_existing_names: bool = False,
     ) -> tuple[OperationDTO, bool]:
         statement = (
             insert(OperationModel)
@@ -158,6 +159,7 @@ class PostgresDatabase(Database):
                 set(reserve_names),
                 set(lock_new_files) | set(lock_existing_files),
                 set(lock_existing_files),
+                reserve_existing_names,
             )
             if conflicts.names_taken or conflicts.files_locked or conflicts.files_not_found:
                 raise PrimitiveRefusedError(operation_id, RefusalReason.CONFLICTS, None, conflicts)
@@ -186,29 +188,15 @@ class PostgresDatabase(Database):
         names: set[FileName],
         files: set[UUID],
         existing_files: set[UUID],
+        reserve_existing_names: bool,
     ) -> CreationConflicts:
-        """Вставить резервирования и блокировки, затем проверить их по индексу.
+        """Вставить блокировки и резервирования, затем проверить их по индексу.
 
         Занятая строка не прерывает вставку, а пропускается, поэтому в ответ попадают все
         конфликты сразу. Строки вставляются в отсортированном порядке: две операции над
         пересекающимися наборами ждут друг друга в одном порядке и не попадают во взаимную
         блокировку.
         """
-        reserved: set[FileName] = set()
-        if names:
-            rows = await session.execute(
-                insert(NameReservationModel)
-                .values(
-                    [
-                        {"source": name.source, "name": name.name, "operation_id": operation_id}
-                        for name in sorted(names, key=lambda name: (name.source, name.name))
-                    ]
-                )
-                .on_conflict_do_nothing()
-                .returning(NameReservationModel.source, NameReservationModel.name)
-            )
-            reserved = {FileName(source=source, name=name) for source, name in rows}
-
         locked: set[UUID] = set()
         if files:
             locked = set(
@@ -228,31 +216,52 @@ class PostgresDatabase(Database):
         # Проверки по индексу идут после вставок, а не до них (раздел «ОПЕРАЦИИ»): имя
         # попадает в индекс только у операции, которая держит его резервирование, а
         # индексную запись удаляет только операция, которая держит блокировку файла.
+        indexed_files = {
+            file_id: FileName(source=source, name=name)
+            for file_id, source, name in await session.execute(
+                select(IndexEntryModel.file_id, IndexEntryModel.source, IndexEntryModel.name).where(
+                    IndexEntryModel.file_id.in_(existing_files & locked)
+                )
+            )
+        }
+        # Имена удаляемых файлов: в индексе они и должны быть, поэтому по нему не проверяются.
+        existing_names = set(indexed_files.values()) if reserve_existing_names else set()
+        names = names | existing_names
+
+        reserved: set[FileName] = set()
+        if names:
+            rows = await session.execute(
+                insert(NameReservationModel)
+                .values(
+                    [
+                        {"source": name.source, "name": name.name, "operation_id": operation_id}
+                        for name in sorted(names, key=lambda name: (name.source, name.name))
+                    ]
+                )
+                .on_conflict_do_nothing()
+                .returning(NameReservationModel.source, NameReservationModel.name)
+            )
+            reserved = {FileName(source=source, name=name) for source, name in rows}
+
+        new_names = reserved - existing_names
         indexed_names = {
             FileName(source=source, name=name)
             for source, name in await session.execute(
                 select(IndexEntryModel.source, IndexEntryModel.name).where(
                     tuple_(IndexEntryModel.source, IndexEntryModel.name).in_(
-                        [(name.source, name.name) for name in reserved]
+                        [(name.source, name.name) for name in new_names]
                     )
                 )
             )
         }
-        for name in reserved:
+        for name in new_names:
             indexed_names |= await cls._path_conflicts(session, name)
-        indexed_files = set(
-            await session.scalars(
-                select(IndexEntryModel.file_id).where(
-                    IndexEntryModel.file_id.in_(existing_files & locked)
-                )
-            )
-        )
         return CreationConflicts(
             names_taken=sorted(
                 (names - reserved) | indexed_names, key=lambda name: (name.source, name.name)
             ),
             files_locked=sorted(files - locked),
-            files_not_found=sorted((existing_files & locked) - indexed_files),
+            files_not_found=sorted((existing_files & locked) - indexed_files.keys()),
         )
 
     @staticmethod
@@ -605,13 +614,22 @@ class PostgresDatabase(Database):
             operation = await self._lock_for_token(session, found.operation_id)
             if operation.state != OperationState.CREATED:
                 raise PrimitiveRefusedError(operation.id, RefusalReason.STATE_MISMATCH, operation)
-            file_path = await session.scalar(
-                select(IndexEntryModel.file_path).where(IndexEntryModel.file_id == found.file_id)
-            )
+            # Одним запросом, то есть на один момент. Блокировка важнее отсутствия в индексе:
+            # незавершенное удаление записи уже стерло, но откат их вернет.
+            file_path, file_locked = (
+                await session.execute(
+                    select(
+                        select(IndexEntryModel.file_path)
+                        .where(IndexEntryModel.file_id == found.file_id)
+                        .scalar_subquery(),
+                        exists().where(FileLockModel.file_id == found.file_id),
+                    )
+                )
+            ).one()
+            if file_locked:
+                raise PrimitiveRefusedError(operation.id, RefusalReason.FILE_LOCKED, operation)
             if file_path is None:
                 raise PrimitiveRefusedError(operation.id, RefusalReason.FILE_NOT_FOUND, operation)
-            if await session.get(FileLockModel, found.file_id) is not None:
-                raise PrimitiveRefusedError(operation.id, RefusalReason.FILE_LOCKED, operation)
             # Тот же токен мог израсходовать одновременный вызов, пока этот ждал строку операции.
             used = await session.scalar(
                 update(TokenModel)

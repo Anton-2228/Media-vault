@@ -157,6 +157,12 @@ class FakeWrapper:
         locked = [file_id for file_id in files if file_id in self.locks]
         indexed = {entry["file_id"] for entry in self.index_entries}
         not_found = [file_id for file_id in existing if file_id not in indexed]
+        if body.get("reserve_existing_names"):
+            # Имена удаляемых файлов — из индекса, и по индексу они не проверяются.
+            paths = [e["file_path"] for e in self.index_entries if e["file_id"] in existing]
+            own = [tuple(path.split("/", 1)[1].rsplit("/", 1)) for path in paths]
+            taken += [name for name in own if name in self.reservations]
+            names += own
         if taken or locked or not_found:
             conflicts = {
                 "names_taken": [{"source": source, "name": name} for source, name in taken],
@@ -246,10 +252,10 @@ class FakeWrapper:
         if operation["state"] != "created":
             return _refused("state_mismatch", operation)
         entry = next((e for e in self.index_entries if e["file_id"] == item["file_id"]), None)
-        if entry is None:
-            return _refused("file_not_found", operation)
         if item["file_id"] in self.locks:
             return _refused("file_locked", operation)
+        if entry is None:
+            return _refused("file_not_found", operation)
         if self._limit_reached(operation, body["limit"]):
             return _refused("transfer_limit_reached", operation)
         self.tokens[operation_id].remove(item)

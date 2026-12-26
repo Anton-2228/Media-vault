@@ -16,9 +16,10 @@ from pydantic import AwareDatetime, BaseModel
 
 
 class OperationType(StrEnum):
-    UPLOAD = "upload"  # остальные типы добавят шаги, которые их создают
+    UPLOAD = "upload"
     REPLACE = "replace"
     METADATA_CHANGE = "metadata_change"
+    DELETE = "delete"
     DOWNLOAD = "download"
     METADATA_QUERY = "metadata_query"
     SOURCE_LISTING = "source_listing"
@@ -205,9 +206,11 @@ class WrapperClient(ABC):
         reserve_names: Collection[FileName] = (),
         lock_new_files: Collection[UUID] = (),
         lock_existing_files: Collection[UUID] = (),
+        reserve_existing_names: bool = False,
     ) -> tuple[Operation, bool]:
         """Примитив 1. Второе значение — создана ли операция этим вызовом: повтор с тем же id
-        возвращает существующую и ничего из своих параметров не применяет."""
+        возвращает существующую и ничего из своих параметров не применяет. С
+        `reserve_existing_names` резервируются и имена файлов из `lock_existing_files`."""
 
     @abstractmethod
     def replace_tokens(
@@ -366,6 +369,7 @@ class HttpWrapperClient(WrapperClient):
         reserve_names: Collection[FileName] = (),
         lock_new_files: Collection[UUID] = (),
         lock_existing_files: Collection[UUID] = (),
+        reserve_existing_names: bool = False,
     ) -> tuple[Operation, bool]:
         response = self._request(
             "POST",
@@ -380,6 +384,7 @@ class HttpWrapperClient(WrapperClient):
                 "reserve_names": [name.model_dump() for name in reserve_names],
                 "lock_new_files": [str(file_id) for file_id in lock_new_files],
                 "lock_existing_files": [str(file_id) for file_id in lock_existing_files],
+                "reserve_existing_names": reserve_existing_names,
             },
         )
         return Operation.model_validate(response.json()), response.status_code == 201

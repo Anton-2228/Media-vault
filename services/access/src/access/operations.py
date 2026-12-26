@@ -18,6 +18,7 @@ from access.owner import FILE_REJECTED_STEP, OwnerActions
 from access.policy import AccessPolicy
 from access.tokens import TokenSigner
 from access.wrapper_client import (
+    MAX_FILE_IDS,
     Conflicts,
     FileName,
     IndexSearch,
@@ -112,6 +113,21 @@ class MetadataChangeRequest(BaseModel):
         if self.update.keys() & set(self.delete):
             raise ValueError("a field must not be both updated and deleted")
         return self
+
+
+# Список файлов одной операции. Повтор id не дает второго токена и второго удаления.
+FileIds = Annotated[
+    list[UUID],
+    Field(min_length=1, max_length=MAX_FILE_IDS),
+    AfterValidator(lambda file_ids: list(dict.fromkeys(file_ids))),
+]
+
+
+class DeletionRequest(BaseModel):
+    """Запрос удаления списка файлов: удаляются все или ни один."""
+
+    operation_id: UUID
+    file_ids: FileIds
 
 
 @dataclass(frozen=True)
@@ -239,7 +255,11 @@ class OperationsService:
             try:
                 operation, created = self.get(client, request.operation_id), False
             except OperationNotFoundError:
-                conflicts = Conflicts(files_not_found=[request.file_id])
+                # Незавершенное удаление файл из индекса уже убрало, но может его вернуть.
+                if self._wrapper.find_locked([request.file_id]):
+                    conflicts = Conflicts(files_locked=[request.file_id])
+                else:
+                    conflicts = Conflicts(files_not_found=[request.file_id])
                 details = {"conflicts": conflicts.model_dump(mode="json")}
                 raise _rejected("conflicts", context, details) from None
 
@@ -274,24 +294,50 @@ class OperationsService:
         мгновенное. Второе значение — создана ли операция этим запросом. Ответ — операция в
         фактическом состоянии, в том числе если переход опередила задача крайних сроков."""
         context = {"operation_id": request.operation_id, "client_id": client.id}
-        if not self._policy.allows(client.id, OperationType.METADATA_CHANGE, (request.file_id,)):
+        file_id = request.file_id
+        if not self._policy.allows(client.id, OperationType.METADATA_CHANGE, (file_id,)):
             raise _rejected("forbidden", context)
         # Пути файла в операции нет: его берут из индекса после блокировки, когда изменить его
         # не может никто. Что файл есть, проверяет примитив создания в своей транзакции.
         sent = request.model_dump(mode="json", exclude={"operation_id"})
+        return self._create_instant(client, OperationType.METADATA_CHANGE, sent, context, [file_id])
+
+    def create_deletion(self, client: Client, request: DeletionRequest) -> tuple[Operation, bool]:
+        """Создать удаление списка файлов и сразу отправить задание. Блокируются все файлы или ни
+        один. Ответ — как у `create_metadata_change`."""
+        context = {"operation_id": request.operation_id, "client_id": client.id}
+        file_ids = request.file_ids
+        if not self._policy.allows(client.id, OperationType.DELETE, file_ids):
+            raise _rejected("forbidden", context)
+        sent = request.model_dump(mode="json", exclude={"operation_id"})
+        return self._create_instant(client, OperationType.DELETE, sent, context, file_ids)
+
+    def _create_instant(
+        self,
+        client: Client,
+        type: OperationType,
+        sent: dict[str, Any],
+        context: dict[str, Any],
+        file_ids: list[UUID],
+    ) -> tuple[Operation, bool]:
+        """Операция над существующими файлами, которая не ждет передачи: создание, перевод в «в
+        обработке» и задание."""
         try:
             operation, created = self._wrapper.create_operation(
-                operation_id=request.operation_id,
-                type=OperationType.METADATA_CHANGE,
+                operation_id=context["operation_id"],
+                type=type,
                 params=sent,
                 client_id=client.id,
                 client_name=client.name,
                 deadline=datetime.now(UTC) + self._instant_deadline,
-                lock_existing_files=[request.file_id],
+                lock_existing_files=file_ids,
+                # Запись индекса удаление стирает до своего конца. Без резервирования имя заняла бы
+                # чужая загрузка, и откат не вернул бы файл на место.
+                reserve_existing_names=type == OperationType.DELETE,
             )
         except WrapperRefusedError as refusal:
             raise _creation_refused(refusal, context) from refusal
-        if not created and not _same(operation, OperationType.METADATA_CHANGE, sent):
+        if not created and not _same(operation, type, sent):
             raise _rejected("params_mismatch", context)
 
         if operation.state == OperationState.CREATED:
@@ -300,11 +346,11 @@ class OperationsService:
                 operation = self._wrapper.transition(operation, OperationState.PROCESSING)
             except WrapperRefusedError as refusal:
                 # Опередили задача крайних сроков или одновременный повтор.
-                logger.info("metadata change moved on concurrently", extra=context)
+                logger.info(f"{type} moved on concurrently", extra=context)
                 return refusal.operation or operation, created
             self._owner.send_job(operation)
-        message = "metadata change created" if created else "metadata change creation repeated"
-        logger.info(message, extra=context | {"state": operation.state})
+        message = "operation created" if created else "creation repeated"
+        logger.info(f"{type} {message}", extra=context | {"state": operation.state})
         return operation, created
 
     def get(self, client: Client, operation_id: UUID) -> Operation:

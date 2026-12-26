@@ -64,6 +64,7 @@ async def create_operation(
         reserve_names=body.reserve_names,
         lock_new_files=body.lock_new_files,
         lock_existing_files=body.lock_existing_files,
+        reserve_existing_names=body.reserve_existing_names,
     )
     if created:
         response.status_code = status.HTTP_201_CREATED

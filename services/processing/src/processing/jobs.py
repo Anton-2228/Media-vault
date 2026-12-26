@@ -1,5 +1,5 @@
-"""Выполнение заданий: обработка загрузки, подмены и изменения метаинформации, откат шагов,
-очистка корзины.
+"""Выполнение заданий: обработка загрузки, подмены, изменения метаинформации и удаления, откат
+шагов, очистка корзины.
 
 Задание несет только id операции и состояние, все параметры берутся из операции. Правила —
 раздел «ОПЕРАЦИИ» спецификации: «Идемпотентность шагов», «Работа с кафкой в сервисе обработки
@@ -16,6 +16,7 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import timedelta
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import UUID
@@ -333,6 +334,8 @@ class JobRunner:
                     steps = self._change_steps(job, changed_json)
                 case "replace":
                     steps = self._change_steps(job, replaced_json, replaces_file=True)
+                case "delete":
+                    steps = self._delete_steps(job)
                 case other:
                     raise StepError(f"no processing for operation type {other}")
             # Шаги сервиса обработки идут после шагов сервиса доступа: продолжаем с первого
@@ -396,6 +399,47 @@ class JobRunner:
         if verdict == content_type.Verdict.UNPROVABLE and params.get("extension") is None:
             raise FileRejectedError("extension_required", extension=entry.extension)
 
+    def _indexed(self, file_id: UUID) -> IndexEntry:
+        entry = self._wrapper.find_index_entry(file_id)
+        if entry is None:
+            raise StepError("file is not in the index")
+        return entry
+
+    @staticmethod
+    def _to_trash(job: _Job, path: str) -> None:
+        trashed = _trash_path(job.operation.id, path)
+        job.move(path, trashed)
+        job.record({"type": StepType.MOVE, "source": path, "target": trashed})
+
+    def _delete_steps(self, job: _Job) -> list[Callable[[], None]]:
+        """По три шага на файл, файлы по очереди: файл в корзину, json в корзину, удаление
+        индексной записи. Она удаляется последней, поэтому пути всех трех шагов — из нее."""
+
+        def file_to_trash(file_id: UUID) -> None:
+            self._to_trash(job, self._indexed(file_id).file_path)
+
+        def json_to_trash(file_id: UUID) -> None:
+            self._to_trash(job, self._indexed(file_id).metadata_path)
+
+        def delete_index_entry(file_id: UUID) -> None:
+            previous = _trash_path(job.operation.id, self._indexed(file_id).metadata_path)
+            # Из json запись восстановит откат, и его же несет событие: негодный останавливает
+            # удаление, пока запись цела.
+            job.from_json(previous, index_entry)
+            data = {
+                "type": StepType.INDEX_ENTRY,
+                "action": "delete",
+                "file_id": str(file_id),
+                "previous": previous,
+            }
+            job.delete_index_entry(data, file_id)
+
+        return [
+            partial(step, UUID(file_id))
+            for file_id in job.operation.params["file_ids"]
+            for step in (file_to_trash, json_to_trash, delete_index_entry)
+        ]
+
     def _change_steps(
         self,
         job: _Job,
@@ -413,29 +457,18 @@ class JobRunner:
         def changed(previous: dict[str, Any]) -> dict[str, Any]:
             return new_json(previous, operation)
 
-        def index_entry_now() -> IndexEntry:
-            entry = self._wrapper.find_index_entry(file_id)
-            if entry is None:
-                raise StepError("file is not in the index")
-            return entry
-
-        def to_trash(path: str) -> None:
-            trashed = _trash_path(operation.id, path)
-            job.move(path, trashed)
-            job.record({"type": StepType.MOVE, "source": path, "target": trashed})
-
         # Файл и json — два шага, а не один: если второго перемещения сделать нельзя, первое уже
         # записано, и откат его отменит.
         def file_to_trash() -> None:
-            entry = index_entry_now()
+            entry = self._indexed(file_id)
             # До первого действия: у отклоненной подмены прежний файл не тронут. Если его на месте
             # уже нет, проверку прошла прерванная попытка, которая успела его переместить.
             if self._wrapper.file_info(entry.file_path).exists:
                 self._check_content(job, entry)
-            to_trash(entry.file_path)
+            self._to_trash(job, entry.file_path)
 
         def json_to_trash() -> None:
-            to_trash(index_entry_now().metadata_path)
+            self._to_trash(job, self._indexed(file_id).metadata_path)
 
         def trashed_from(root: str) -> dict[str, Any]:
             """Записанный шаг, который переместил в корзину файл из `root`."""
@@ -506,7 +539,7 @@ class JobRunner:
                 job.record(undo)
             case StepType.INDEX_ENTRY if data["action"] == "create":
                 job.delete_index_entry(undo, UUID(data["file_id"]))
-            case StepType.INDEX_ENTRY if data["action"] == "update":
+            case StepType.INDEX_ENTRY if data["action"] in ("update", "delete"):
                 # Запись задается заново по прежнему json из корзины вместе со всей историей.
                 entry, history = job.from_json(data["previous"], index_entry)
                 job.set_index_entry(undo, entry, history)

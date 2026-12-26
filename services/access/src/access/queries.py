@@ -23,7 +23,7 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, Field
 from access import naming
 from access.metadata import Extension
 from access.metrics import METADATA_DIVERGENCES
-from access.operations import Client, RejectedError
+from access.operations import Client, FileIds, RejectedError
 from access.owner import FILES_NOT_FOUND_STEP
 from access.policy import AccessPolicy
 from access.tokens import TokenSigner
@@ -111,12 +111,7 @@ class SourceListingPage(BaseModel):
 
 
 class DownloadRequest(BaseModel):
-    # Повтор id не дает второго токена на тот же файл.
-    file_ids: Annotated[
-        list[UUID],
-        Field(min_length=1, max_length=MAX_FILE_IDS),
-        AfterValidator(lambda file_ids: list(dict.fromkeys(file_ids))),
-    ]
+    file_ids: FileIds
 
 
 @dataclass(frozen=True)
@@ -175,6 +170,11 @@ class ReadQueries:
         with self._operation(client, OperationType.METADATA_QUERY, params) as (operation, context):
             page = self._wrapper.search_index(search)
             files, changing, diverged = self._read(page.entries, context)
+            if request.file_ids and request.cursor is None:
+                # Запрошенный файл, который незавершенное удаление уже убрало из индекса.
+                found = {entry.file_id for entry in page.entries}
+                absent = [file_id for file_id in request.file_ids if file_id not in found]
+                changing += self._wrapper.find_locked(absent) if absent else ()
             # По последней найденной записи, даже если она изменяется: иначе ее бы отдали снова.
             next_cursor = _encode_cursor(page.entries[-1]) if page.more else None
             self._complete(
@@ -218,7 +218,12 @@ class ReadQueries:
         with self._operation(client, OperationType.DOWNLOAD, params, ttl) as (operation, context):
             search = IndexSearch(file_ids=request.file_ids, limit=len(request.file_ids))
             found = {entry.file_id for entry in self._wrapper.search_index(search).entries}
-            missing = [str(file_id) for file_id in request.file_ids if file_id not in found]
+            missing = [file_id for file_id in request.file_ids if file_id not in found]
+            if missing:
+                # Удаляемый файл может вернуться откатом: его, как заблокированный, отклонит
+                # проверка токена.
+                locked = self._wrapper.find_locked(missing)
+                missing = [str(file_id) for file_id in missing if file_id not in locked]
             if missing:
                 # Причина — шагом: по нему задача крайних сроков отличит отказ, который не
                 # удалось перевести в «ошибка», от скачивания, у которого истек ttl токенов.
