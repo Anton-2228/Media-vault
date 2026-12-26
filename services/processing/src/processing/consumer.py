@@ -10,7 +10,9 @@ import json
 import logging
 import queue
 import threading
+import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from uuid import UUID
@@ -59,9 +61,15 @@ class JobConsumer:
         topic: str,
         max_message_bytes: int,
         workers: int,
+        is_rebuilding: Callable[[], bool] | None = None,
+        rebuilding_check_interval: float = 5.0,
     ) -> None:
         self._runner = runner
         self._topic = topic
+        self._is_rebuilding = is_rebuilding
+        self._rebuilding_check_interval = rebuilding_check_interval
+        self._rebuilding = False
+        self._next_rebuild_check = 0.0
         self._config = {
             "bootstrap.servers": bootstrap_servers,
             "group.id": group,
@@ -95,12 +103,14 @@ class JobConsumer:
 
     def _loop(self) -> None:
         consumer = confluent_kafka.Consumer(self._config)
+        self._check_rebuilding(consumer)
         consumer.subscribe(
             [self._topic], on_assign=self._assigned, on_revoke=self._revoked, on_lost=self._revoked
         )
         try:
             while not self._stopped.is_set():
                 self._commit_finished(consumer)
+                self._check_rebuilding(consumer)
                 # Столько же ждет завершенное задание, прежде чем начнется следующее.
                 message = consumer.poll(0.02)
                 if message is None:
@@ -115,15 +125,58 @@ class JobConsumer:
             self._commit_finished(consumer)
             consumer.close()
 
+    def _check_rebuilding(self, consumer: confluent_kafka.Consumer) -> None:
+        if self._is_rebuilding is None:
+            return
+        now = time.monotonic()
+        if now < self._next_rebuild_check:
+            return
+        self._next_rebuild_check = now + self._rebuilding_check_interval
+        try:
+            rebuilding = self._is_rebuilding()
+        except Exception as error:
+            logger.warning("index status check failed", extra={"error": str(error)})
+            return
+        if rebuilding == self._rebuilding:
+            return
+        self._rebuilding = rebuilding
+        if rebuilding:
+            self._pause_for_rebuild(consumer)
+        else:
+            self._resume_after_rebuild(consumer)
+
+    def _pause_for_rebuild(self, consumer: confluent_kafka.Consumer) -> None:
+        if self._partitions:
+            consumer.pause(
+                [confluent_kafka.TopicPartition(self._topic, number) for number in self._partitions]
+            )
+        logger.info("index rebuild in progress, pausing job consumption")
+
+    def _resume_after_rebuild(self, consumer: confluent_kafka.Consumer) -> None:
+        to_resume = [
+            confluent_kafka.TopicPartition(self._topic, number)
+            for number, partition in self._partitions.items()
+            if not partition.paused
+        ]
+        if to_resume:
+            consumer.resume(to_resume)
+        for partition in self._partitions.values():
+            if not partition.busy and partition.waiting and not self._stopped.is_set():
+                self._start_next(partition)
+        logger.info("index rebuild finished, resuming job consumption")
+
     def _assigned(
         self, consumer: confluent_kafka.Consumer, partitions: list[confluent_kafka.TopicPartition]
     ) -> None:
         for partition in partitions:
             self._partitions[partition.partition] = _Partition()
         consumer.assign(partitions)
-        # librdkafka сохраняет паузу после отзыва и повторного назначения: без снятия партиция,
-        # отозванная посреди задания, больше не читалась бы.
-        consumer.resume(partitions)
+        if self._rebuilding:
+            consumer.pause(partitions)
+        else:
+            # librdkafka сохраняет паузу после отзыва и повторного назначения: без снятия партиция,
+            # отозванная посреди задания, больше не читалась бы.
+            consumer.resume(partitions)
         logger.info("partitions assigned", extra={"partitions": [p.partition for p in partitions]})
 
     def _revoked(
@@ -140,7 +193,7 @@ class JobConsumer:
         if partition is None:
             return
         partition.waiting.append(message)
-        if not partition.busy:
+        if not partition.busy and not self._rebuilding:
             self._start_next(partition)
         if len(partition.waiting) >= MAX_WAITING and not partition.paused:
             consumer.pause([confluent_kafka.TopicPartition(message.topic(), message.partition())])
@@ -187,14 +240,15 @@ class JobConsumer:
             except confluent_kafka.KafkaException as error:
                 # Задание придет повторно и будет отброшено как устаревшее или продолжено.
                 logger.warning("offset commit failed", extra={"error": str(error)})
-            if partition.waiting and not self._stopped.is_set():
+            if partition.waiting and not self._stopped.is_set() and not self._rebuilding:
                 self._start_next(partition)
             else:
                 partition.busy = False
             if partition.paused and len(partition.waiting) <= MAX_WAITING // 2:
-                consumer.resume(
-                    [confluent_kafka.TopicPartition(message.topic(), message.partition())]
-                )
+                if not self._rebuilding:
+                    consumer.resume(
+                        [confluent_kafka.TopicPartition(message.topic(), message.partition())]
+                    )
                 partition.paused = False
 
     def _update_lag(self, report: str) -> None:

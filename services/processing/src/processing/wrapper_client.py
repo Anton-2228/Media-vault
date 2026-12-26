@@ -61,6 +61,13 @@ class IndexEntry(BaseModel):
     metadata_path: str
 
 
+class IndexStatus(BaseModel):
+    """Состояние индекса метаинформации (примитив 13 обертки)."""
+
+    empty: bool
+    rebuilding: bool
+
+
 class WrapperRefusedError(Exception):
     """Отказ примитива: операция не в ожидаемом состоянии или шаг с этим номером уже записан.
     Ничего не изменено."""
@@ -185,6 +192,27 @@ class WrapperClient(ABC):
         file_id: UUID,
     ) -> Step:
         """Примитив 7: удалить индексную запись с историей, записав шаг."""
+
+    @abstractmethod
+    def index_status(self) -> IndexStatus:
+        """Состояние индекса: пуст ли он и идет ли построение сканированием."""
+
+    @abstractmethod
+    def start_index_rebuild(self, *, clear: bool = False) -> IndexStatus:
+        """Примитив 13: включить признак построения индекса, с `clear` — очистить его."""
+
+    @abstractmethod
+    def finish_index_rebuild(self) -> IndexStatus:
+        """Примитив 13: снять признак построения индекса."""
+
+    @abstractmethod
+    def list_metadata_files(self) -> list[str]:
+        """Относительные пути всех `.json` файлов внутри `metadata/`."""
+
+    @abstractmethod
+    def create_index_entry(self, *, entry: dict[str, Any], history: list[dict[str, Any]]) -> bool:
+        """Создать индексную запись и историю без операции и шага (сканирование). Возвращает
+        `True`, если запись создана, и `False` при идемпотентном повторе."""
 
     @abstractmethod
     def close(self) -> None:
@@ -365,6 +393,23 @@ class HttpWrapperClient(WrapperClient):
             {"step": self._step(number, expected_state, data), "file_id": str(file_id)},
         )
         return Step.model_validate(response.json())
+
+    def index_status(self) -> IndexStatus:
+        return IndexStatus.model_validate(self._request("GET", "/index/status").json())
+
+    def start_index_rebuild(self, *, clear: bool = False) -> IndexStatus:
+        response = self._request("POST", "/index/rebuild/start", {"clear": clear})
+        return IndexStatus.model_validate(response.json())
+
+    def finish_index_rebuild(self) -> IndexStatus:
+        return IndexStatus.model_validate(self._request("POST", "/index/rebuild/finish").json())
+
+    def list_metadata_files(self) -> list[str]:
+        return list(self._request("GET", "/storage/metadata-files").json()["paths"])
+
+    def create_index_entry(self, *, entry: dict[str, Any], history: list[dict[str, Any]]) -> bool:
+        response = self._request("POST", "/index/entries", {"entry": entry, "history": history})
+        return response.status_code == 201
 
     def close(self) -> None:
         self._client.close()

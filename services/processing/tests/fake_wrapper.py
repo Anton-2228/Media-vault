@@ -26,6 +26,7 @@ class FakeWrapper:
         self.files: dict[str, bytes] = {}
         self.index: dict[str, dict] = {}
         self.history: dict[str, list[dict]] = {}
+        self.rebuilding = False
         self.requests: list[tuple[str, str]] = []
         # Хранилище недоступно: на любой запрос 503.
         self.unavailable = False
@@ -61,6 +62,30 @@ class FakeWrapper:
                 if body["path"] not in self.files:
                     return _storage_refused("path_not_found")
                 return httpx.Response(200, content=self.files[body["path"]])
+            case "GET", ["storage", "metadata-files"]:
+                paths = sorted(
+                    path
+                    for path in self.files
+                    if path.startswith("metadata/") and path.endswith(".json")
+                )
+                return httpx.Response(200, json={"paths": paths})
+            case "GET", ["index", "status"]:
+                return httpx.Response(200, json=self._index_status())
+            case "POST", ["index", "rebuild", "start"]:
+                self.rebuilding = True
+                if body and body.get("clear"):
+                    self.index.clear()
+                    self.history.clear()
+                return httpx.Response(200, json=self._index_status())
+            case "POST", ["index", "rebuild", "finish"]:
+                self.rebuilding = False
+                return httpx.Response(200, json=self._index_status())
+            case "POST", ["index", "clear"]:
+                self.index.clear()
+                self.history.clear()
+                return httpx.Response(204)
+            case "POST", ["index", "entries"]:
+                return self._create_index_entry(body)
             case "POST", ["index", "search"]:
                 found = [self.index[id] for id in body["file_ids"] if id in self.index]
                 return httpx.Response(200, json={"entries": found, "more": False})
@@ -149,6 +174,23 @@ class FakeWrapper:
     def _delete_directory(self, path: str) -> None:
         for file in [file for file in self.files if file.startswith(f"{path}/")]:
             del self.files[file]
+
+    def _index_status(self) -> dict:
+        return {"empty": not self.index, "rebuilding": self.rebuilding}
+
+    def _create_index_entry(self, body: dict) -> httpx.Response:
+        entry = body["entry"]
+        existing = self.index.get(entry["file_id"])
+        if existing is not None:
+            if (existing["source"], existing["name"]) != (entry["source"], entry["name"]):
+                return _refused("name_taken")
+            return httpx.Response(200, json=existing)
+        for other in self.index.values():
+            if (other["source"], other["name"]) == (entry["source"], entry["name"]):
+                return _refused("name_taken")
+        self.index[entry["file_id"]] = entry
+        self.history[entry["file_id"]] = body["history"]
+        return httpx.Response(201, json=entry)
 
     def _set_index_entry(self, operation_id: str, body: dict) -> httpx.Response:
         refusal = self._add_step(operation_id, body["step"])

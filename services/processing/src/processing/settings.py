@@ -19,6 +19,12 @@ class Settings(BaseSettings):
     results_topic: str = "processing-results"
     # Группа консьюмеров: экземпляры сервиса делят партиции заданий между собой.
     consumer_group: str = "processing"
+    # Брокер Celery: в общем Redis сервис держит свою очередь.
+    redis_url: str = "redis://redis:6379/0"
+    # При запуске очистить индекс и построить его заново сканированием `metadata/`.
+    rebuild_index_on_startup: bool = False
+    # Как часто консьюмер проверяет, идет ли построение индекса, секунды.
+    index_check_interval: float = Field(default=5.0, gt=0)
     # Размер пула воркеров. Он же предел одновременно обрабатываемых партиций: в работе не
     # больше одного задания партиции, остальные ждут своей очереди.
     workers: int = Field(default=4, ge=1)

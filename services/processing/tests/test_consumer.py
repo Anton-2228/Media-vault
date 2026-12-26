@@ -354,3 +354,39 @@ def test_job_moves_to_another_instance_when_its_owner_leaves(kafka: str):
     assert runners[owner].outcomes == [Outcome.REVOKED]
     assert runners[1 - owner].outcomes == [Outcome.PROCESSED]
     assert_processed_once(wrapper, operation_id, producer)
+
+
+def test_job_arriving_during_index_rebuild_runs_after_rebuild_finishes(kafka: str):
+    """Пока идет построение индекса (`rebuilding=True`), задания из кафки не берутся; после
+    снятия признака пришедшее задание выполняется."""
+    jobs_topic, group = f"jobs-{uuid.uuid4()}", f"processing-{uuid.uuid4()}"
+    wrapper = FakeWrapper()
+    operation_id = add_upload(wrapper)
+    producer = RecordingProducer()
+    runner = RecordingRunner(build_runner(wrapper, producer))
+    rebuilding = threading.Event()
+    rebuilding.set()
+    send_jobs(kafka, jobs_topic, operation_id, 1)
+
+    consumer = JobConsumer(
+        runner,
+        bootstrap_servers=kafka,
+        group=group,
+        topic=jobs_topic,
+        max_message_bytes=MAX_MESSAGE_BYTES,
+        workers=2,
+        is_rebuilding=rebuilding.is_set,
+        rebuilding_check_interval=0.1,
+    )
+    consumer.start()
+    try:
+        wait_for(lambda: consumer._partitions.get(0) is not None)
+        time.sleep(1.5)
+        assert runner.started == 0
+        rebuilding.clear()
+        wait_for(lambda: len(runner.outcomes) == 1)
+    finally:
+        consumer.stop()
+
+    assert runner.outcomes == [Outcome.PROCESSED]
+    assert_processed_once(wrapper, operation_id, producer)

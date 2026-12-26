@@ -24,6 +24,27 @@ CONSUMER_LAG = Gauge(
     "Messages of the jobs topic not yet committed by this instance, by partition.",
     ["topic", "partition"],
 )
+INDEX_SCAN_IN_PROGRESS = Gauge(
+    "processing_index_scan_in_progress",
+    "Whether an index rebuild scan is currently running (1) or not (0).",
+)
+INDEX_SCAN_FILES_TOTAL = Gauge(
+    "processing_index_scan_files_total",
+    "Total number of metadata json files found for the current or last index scan.",
+)
+INDEX_SCAN_FILES_PROCESSED = Gauge(
+    "processing_index_scan_files_processed",
+    "Number of metadata json files processed in the current or last index scan.",
+)
+INDEX_SCAN_FILES_INDEXED = Counter(
+    "processing_index_scan_files_indexed",
+    "Metadata json files indexed during scans.",
+)
+INDEX_SCAN_FILES_SKIPPED = Counter(
+    "processing_index_scan_files_skipped",
+    "Metadata json files skipped during scans due to errors or conflicts.",
+    ["reason"],
+)
 
 
 class MetricsMiddleware:
