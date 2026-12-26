@@ -2,6 +2,7 @@ from wrapper.database.dto import (
     FileLockDTO,
     HistoryEntryDTO,
     IndexEntryDTO,
+    IndexStateDTO,
     IssuedIdDTO,
     NameReservationDTO,
     OperationDTO,
@@ -12,6 +13,7 @@ from wrapper.database.models import (
     FileLockModel,
     HistoryEntryModel,
     IndexEntryModel,
+    IndexStateModel,
     IssuedIdModel,
     NameReservationModel,
     OperationModel,
@@ -66,3 +68,9 @@ class HistoryEntryMapper:
     @staticmethod
     def to_dto(model: HistoryEntryModel) -> HistoryEntryDTO:
         return HistoryEntryDTO.model_validate(model)
+
+
+class IndexStateMapper:
+    @staticmethod
+    def to_dto(model: IndexStateModel) -> IndexStateDTO:
+        return IndexStateDTO.model_validate(model)

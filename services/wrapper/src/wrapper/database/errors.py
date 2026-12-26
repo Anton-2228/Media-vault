@@ -19,6 +19,7 @@ class RefusalReason(StrEnum):
     FILE_NOT_FOUND = "file_not_found"
     FILE_LOCKED = "file_locked"
     TRANSFER_LIMIT_REACHED = "transfer_limit_reached"
+    INDEX_REBUILDING = "index_rebuilding"
 
 
 class DatabaseUnavailableError(Exception):

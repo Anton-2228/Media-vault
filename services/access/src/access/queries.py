@@ -38,6 +38,7 @@ from access.wrapper_client import (
     Source,
     StorageRefusedError,
     WrapperClient,
+    WrapperRefusedError,
 )
 
 logger = logging.getLogger(__name__)
@@ -310,14 +311,23 @@ class ReadQueries:
         """Операция чтения в «создана» на время блока. Блок, который не завершил операцию
         (`_complete`) и бросил исключение, переводит ее в «ошибка». Крайний срок по умолчанию —
         у чтения внутри запроса."""
-        operation, _ = self._wrapper.create_operation(
-            operation_id=uuid4(),
-            type=type,
-            params=params,
-            client_id=client.id,
-            client_name=client.name,
-            deadline=datetime.now(UTC) + (deadline or self._deadline),
-        )
+        try:
+            operation, _ = self._wrapper.create_operation(
+                operation_id=uuid4(),
+                type=type,
+                params=params,
+                client_id=client.id,
+                client_name=client.name,
+                deadline=datetime.now(UTC) + (deadline or self._deadline),
+            )
+        except WrapperRefusedError as refusal:
+            if refusal.reason == "index_rebuilding":
+                logger.info(
+                    "read rejected",
+                    extra={"client_id": client.id, "type": type, "reason": "system_initializing"},
+                )
+                raise RejectedError("system_initializing") from refusal
+            raise
         context = {"operation_id": operation.id, "client_id": client.id, "type": type}
         try:
             yield operation, context

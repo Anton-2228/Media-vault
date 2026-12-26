@@ -8,13 +8,23 @@ from fastapi import APIRouter, Response, status
 
 from wrapper.api.dependencies import DatabaseDependency
 from wrapper.api.schemas import (
+    CreateIndexEntryRequest,
     DeleteIndexEntryRequest,
     FileIdsRequest,
     LockedFiles,
     SourceListingRequest,
+    StartRebuildRequest,
     UpsertIndexEntryRequest,
 )
-from wrapper.database.dto import HistoryEntryDTO, IndexPage, IndexSearch, SourceListing, StepDTO
+from wrapper.database.dto import (
+    HistoryEntryDTO,
+    IndexEntryDTO,
+    IndexPage,
+    IndexSearch,
+    IndexStatusDTO,
+    SourceListing,
+    StepDTO,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -87,6 +97,48 @@ async def search_index(body: IndexSearch, database: DatabaseDependency) -> Index
 @router.post("/index/sources")
 async def list_sources(body: SourceListingRequest, database: DatabaseDependency) -> SourceListing:
     return await database.list_sources(body.source)
+
+
+@router.post("/index/entries")
+async def create_index_entry(
+    body: CreateIndexEntryRequest, database: DatabaseDependency, response: Response
+) -> IndexEntryDTO:
+    entry, created = await database.create_index_entry(
+        entry=body.entry,
+        history=[
+            HistoryEntryDTO(file_id=body.entry.file_id, **row.model_dump()) for row in body.history
+        ],
+    )
+    if created:
+        response.status_code = status.HTTP_201_CREATED
+    return entry
+
+
+@router.post("/index/clear", status_code=status.HTTP_204_NO_CONTENT)
+async def clear_index(database: DatabaseDependency) -> None:
+    await database.clear_index()
+    logger.info("metadata index cleared")
+
+
+@router.get("/index/status")
+async def get_index_status(database: DatabaseDependency) -> IndexStatusDTO:
+    return await database.get_index_status()
+
+
+@router.post("/index/rebuild/start")
+async def start_index_rebuild(
+    body: StartRebuildRequest, database: DatabaseDependency
+) -> IndexStatusDTO:
+    status_dto = await database.start_index_rebuild(clear=body.clear)
+    logger.info("index rebuild started", extra={"clear": body.clear})
+    return status_dto
+
+
+@router.post("/index/rebuild/finish")
+async def finish_index_rebuild(database: DatabaseDependency) -> IndexStatusDTO:
+    status_dto = await database.finish_index_rebuild()
+    logger.info("index rebuild finished", extra={"empty": status_dto.empty})
+    return status_dto
 
 
 @router.post("/file-locks/check")

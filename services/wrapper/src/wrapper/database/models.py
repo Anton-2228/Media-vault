@@ -4,6 +4,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -152,3 +153,14 @@ class HistoryEntryModel(Base):
     change_type: Mapped[str] = mapped_column(Text)
     client_id: Mapped[UUID]
     changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class IndexStateModel(Base):
+    """Единственная строка с признаком идущего построения индекса сканированием."""
+
+    __tablename__ = "index_state"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_index_state_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    rebuilding: Mapped[bool] = mapped_column(server_default=false())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

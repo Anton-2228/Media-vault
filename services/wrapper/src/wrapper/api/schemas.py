@@ -246,3 +246,18 @@ class UpsertIndexEntryRequest(BaseModel):
 class DeleteIndexEntryRequest(BaseModel):
     step: AddStepRequest
     file_id: UUID
+
+
+class CreateIndexEntryRequest(BaseModel):
+    """Индексная запись без операции и шага: используется при построении индекса сканированием."""
+
+    entry: IndexEntryRequest
+    history: list[HistoryRowRequest]
+
+
+class StartRebuildRequest(BaseModel):
+    clear: bool = False
+
+
+class MetadataFiles(BaseModel):
+    paths: list[str]

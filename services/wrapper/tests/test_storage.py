@@ -181,6 +181,23 @@ async def test_directory_lists_its_entries_and_a_missing_one_is_empty(storage: S
     assert await storage.list_directory("trash") == []
 
 
+async def test_list_files_walks_nested_sources_and_ignores_other_roots(storage: Storage):
+    assert await storage.list_files("metadata") == []
+
+    await storage.write("metadata/a/one.jpg.json", stream(b"{}"))
+    await storage.write("metadata/a/b/c/two.mp4.json", stream(b"{}"))
+    await storage.write("metadata/top.txt.json", stream(b"{}"))
+    await storage.write("file_storage/a/one.jpg", stream(b"bytes"))
+    await storage.write("trash/op-1/metadata/a/old.jpg.json", stream(b"{}"))
+    await storage.write("temp/op-2/incoming.jpg", stream(b"bytes"))
+
+    assert await storage.list_files("metadata") == [
+        "metadata/a/b/c/two.mp4.json",
+        "metadata/a/one.jpg.json",
+        "metadata/top.txt.json",
+    ]
+
+
 async def test_without_partial_files_nothing_is_deleted(storage: Storage):
     assert await storage.delete_partial_files(60) == 0
 
@@ -195,6 +212,7 @@ async def test_without_partial_files_nothing_is_deleted(storage: Storage):
         lambda storage: storage.delete_file(FILE),
         lambda storage: storage.delete_directory("trash/x"),
         lambda storage: storage.list_directory("temp"),
+        lambda storage: storage.list_files("metadata"),
         lambda storage: storage.delete_partial_files(60),
     ],
     ids=[
@@ -205,6 +223,7 @@ async def test_without_partial_files_nothing_is_deleted(storage: Storage):
         "delete_file",
         "delete_directory",
         "list_directory",
+        "list_files",
         "delete_partial_files",
     ],
 )

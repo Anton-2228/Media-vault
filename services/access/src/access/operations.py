@@ -228,6 +228,9 @@ class OperationsService:
             raise _rejected("forbidden", context)
 
         sent = request.model_dump(mode="json", exclude={"operation_id"})
+        # Подмена читает индекс до создания операции; пока он строится, файла в нем может не быть.
+        if self._wrapper.index_status().rebuilding:
+            raise _rejected("system_initializing", context)
         found = self._wrapper.search_index(IndexSearch(file_ids=[request.file_id], limit=1))
         if found.entries:
             # Имя и расширение файла не меняет ни одна операция, поэтому их можно прочитать до
@@ -377,6 +380,8 @@ def _same(operation: Operation, type: OperationType, sent: dict[str, Any]) -> bo
 
 
 def _creation_refused(refusal: WrapperRefusedError, context: dict[str, Any]) -> RejectedError:
+    if refusal.reason == "index_rebuilding":
+        return _rejected("system_initializing", context)
     if refusal.reason == "conflicts" and refusal.conflicts is not None:
         details = {"conflicts": refusal.conflicts.model_dump(mode="json")}
         return _rejected("conflicts", context, details)

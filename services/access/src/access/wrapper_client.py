@@ -145,6 +145,13 @@ class SourceListing(BaseModel):
     sources: list[Source]
 
 
+class IndexStatus(BaseModel):
+    """Пуст ли индекс и идет ли сейчас его построение сканированием."""
+
+    empty: bool
+    rebuilding: bool
+
+
 class FileName(BaseModel):
     source: str
     name: str
@@ -293,6 +300,10 @@ class WrapperClient(ABC):
     @abstractmethod
     def list_sources(self, source: str | None) -> SourceListing:
         """Источники следующего уровня под `source`, склеенным через «/», без него — верхнего."""
+
+    @abstractmethod
+    def index_status(self) -> IndexStatus:
+        """Пуст ли индекс и идет ли сейчас его построение сканированием."""
 
     @abstractmethod
     def read(self, path: str) -> bytes:
@@ -501,6 +512,9 @@ class HttpWrapperClient(WrapperClient):
     def list_sources(self, source: str | None) -> SourceListing:
         response = self._request("POST", "/index/sources", {"source": source})
         return SourceListing.model_validate(response.json())
+
+    def index_status(self) -> IndexStatus:
+        return IndexStatus.model_validate(self._request("GET", "/index/status").json())
 
     def read(self, path: str) -> bytes:
         return self._request("POST", "/storage/read", {"path": path}).content

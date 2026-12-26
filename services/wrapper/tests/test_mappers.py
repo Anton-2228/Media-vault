@@ -7,6 +7,7 @@ from wrapper.database.mappers import (
     FileLockMapper,
     HistoryEntryMapper,
     IndexEntryMapper,
+    IndexStateMapper,
     IssuedIdMapper,
     NameReservationMapper,
     TokenMapper,
@@ -15,6 +16,7 @@ from wrapper.database.models import (
     FileLockModel,
     HistoryEntryModel,
     IndexEntryModel,
+    IndexStateModel,
     IssuedIdModel,
     NameReservationModel,
     TokenModel,
@@ -67,6 +69,11 @@ ID = uuid.uuid4()
                 "client_id": ID,
                 "changed_at": NOW,
             },
+        ),
+        (
+            IndexStateMapper,
+            IndexStateModel,
+            {"id": 1, "rebuilding": True, "updated_at": NOW},
         ),
     ],
 )

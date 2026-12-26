@@ -215,3 +215,160 @@ def test_delete_removes_the_entry_with_its_history_and_a_repeat_is_harmless(
     assert index.entry(file["file_id"]) is None
     assert index.history(file["file_id"]) == set()
     assert steps(client, operation) == [1, 2, 3]
+
+
+def test_list_metadata_files_returns_only_json_inside_metadata(client: TestClient, storage_root):
+    prefix = f"scan-{uuid.uuid4()}"
+    expected = [
+        f"metadata/{prefix}/phone/2026/01/clip.mp4.json",
+        f"metadata/{prefix}/telegram/chat/photo.jpg.json",
+    ]
+    excluded = [
+        f"metadata/{prefix}/phone/readme.txt",
+        f"file_storage/{prefix}/telegram/chat/photo.jpg",
+        f"trash/op-1/metadata/{prefix}/telegram/chat/old.jpg.json",
+        f"temp/op-2/{prefix}/photo.jpg.json",
+    ]
+    for rel in (*expected, *excluded):
+        path = storage_root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{}")
+
+    response = client.get("/storage/metadata-files")
+
+    assert response.status_code == 200
+    paths = response.json()["paths"]
+    assert [path for path in paths if prefix in path] == expected
+    assert all(path.startswith("metadata/") and path.endswith(".json") for path in paths)
+
+
+def test_create_index_entry_without_step_creates_repeats_and_refuses_conflicts(
+    client: TestClient, index
+):
+    first = entry()
+    op_id = str(uuid.uuid4())
+    body = {"entry": first, "history": [row(op_id)]}
+
+    created = client.post("/index/entries", json=body)
+    repeated = client.post("/index/entries", json=body)
+
+    assert created.status_code == 201
+    assert repeated.status_code == 200
+    assert index.entry(first["file_id"])["size"] == 5
+    assert index.history(first["file_id"]) == {op_id}
+
+    # Другой файл с той же парой «источник + имя» — отказ, индекс не изменен.
+    same_name = entry(source=first["source"], name=first["name"])
+    conflict = client.post("/index/entries", json={"entry": same_name, "history": [row(op_id)]})
+    assert conflict.status_code == 409
+    assert conflict.json() == {"code": "refused", "reason": "name_taken", "operation": None}
+    assert index.entry(same_name["file_id"]) is None
+    assert index.history(same_name["file_id"]) == set()
+
+    # Тот же file_id с другим путем — тоже отказ, прежняя запись не изменена.
+    moved = first | {"name": "other.jpg"}
+    moved_conflict = client.post("/index/entries", json={"entry": moved, "history": []})
+    assert moved_conflict.status_code == 409
+    assert moved_conflict.json()["reason"] == "name_taken"
+    assert index.entry(first["file_id"])["size"] == 5
+
+
+def test_clear_index_empties_index_and_history_leaving_operations_and_reservations(
+    client: TestClient, database_url: str, index
+):
+    client_id = str(uuid.uuid4())
+    op_id = str(uuid.uuid4())
+    client.post(
+        "/issued-ids",
+        json={"id": op_id, "client_id": client_id, "expires_at": "2099-01-01T00:00:00Z"},
+    )
+    created = client.post(
+        "/operations",
+        json={
+            "id": op_id,
+            "type": "upload",
+            "params": {},
+            "client_id": client_id,
+            "client_name": "сборщик",
+            "deadline": "2099-01-01T00:00:00Z",
+            "reserve_names": [{"source": "telegram/chat", "name": "reserved.jpg"}],
+            "lock_new_files": [str(uuid.uuid4())],
+        },
+    )
+    assert created.status_code == 201
+
+    file = entry()
+    client.post("/index/entries", json={"entry": file, "history": [row(op_id)]})
+    assert client.get("/index/status").json() == {"empty": False, "rebuilding": False}
+
+    cleared = client.post("/index/clear")
+    assert cleared.status_code == 204
+    assert client.get("/index/status").json() == {"empty": True, "rebuilding": False}
+    assert index.entry(file["file_id"]) is None
+    assert index.history(file["file_id"]) == set()
+
+    # Операция и ее резервирование остались на месте.
+    assert client.get(f"/operations/{op_id}").status_code == 200
+    engine = create_engine(database_url, poolclass=NullPool)
+    with engine.connect() as connection:
+        reservations = connection.scalar(
+            text("SELECT count(*) FROM name_reservations WHERE operation_id = :id"),
+            {"id": op_id},
+        )
+    engine.dispose()
+    assert reservations == 1
+
+
+def test_index_rebuild_blocks_operation_creation_until_finished(client: TestClient, index):
+    file = entry()
+    client.post("/index/entries", json={"entry": file, "history": []})
+
+    started = client.post("/index/rebuild/start", json={"clear": True})
+    assert started.status_code == 200
+    assert started.json() == {"empty": True, "rebuilding": True}
+    assert index.entry(file["file_id"]) is None
+
+    # Выданный id при отказе не расходуется.
+    client_id = str(uuid.uuid4())
+    op_id = str(uuid.uuid4())
+    client.post(
+        "/issued-ids",
+        json={"id": op_id, "client_id": client_id, "expires_at": "2099-01-01T00:00:00Z"},
+    )
+    upload_body = {
+        "id": op_id,
+        "type": "upload",
+        "params": {},
+        "client_id": client_id,
+        "client_name": "сборщик",
+        "deadline": "2099-01-01T00:00:00Z",
+    }
+    refused_upload = client.post("/operations", json=upload_body)
+    assert refused_upload.status_code == 409
+    assert refused_upload.json() == {
+        "code": "refused",
+        "reason": "index_rebuilding",
+        "operation": None,
+    }
+
+    refused_read = client.post(
+        "/operations",
+        json={
+            "id": str(uuid.uuid4()),
+            "type": "metadata_query",
+            "params": {},
+            "client_id": client_id,
+            "client_name": "сборщик",
+            "deadline": "2099-01-01T00:00:00Z",
+        },
+    )
+    assert refused_read.status_code == 409
+    assert refused_read.json()["reason"] == "index_rebuilding"
+
+    finished = client.post("/index/rebuild/finish")
+    assert finished.status_code == 200
+    assert finished.json() == {"empty": True, "rebuilding": False}
+
+    # После окончания сканирования тот же выданный id проходит.
+    created = client.post("/operations", json=upload_body)
+    assert created.status_code == 201

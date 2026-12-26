@@ -20,6 +20,7 @@ from wrapper.database.dto import (
     IndexEntryDTO,
     IndexPage,
     IndexSearch,
+    IndexStatusDTO,
     IssuedIdDTO,
     OperationBatch,
     OperationDTO,
@@ -40,6 +41,7 @@ from wrapper.database.errors import (
 from wrapper.database.interface import Database
 from wrapper.database.mappers import (
     IndexEntryMapper,
+    IndexStateMapper,
     IssuedIdMapper,
     OperationMapper,
     StepMapper,
@@ -48,6 +50,7 @@ from wrapper.database.models import (
     FileLockModel,
     HistoryEntryModel,
     IndexEntryModel,
+    IndexStateModel,
     IssuedIdModel,
     NameReservationModel,
     OperationModel,
@@ -135,6 +138,11 @@ class PostgresDatabase(Database):
         # Исключение внутри транзакции откатывает ее целиком: при отказе не остается ни
         # операции, ни резервирований, ни блокировок, а выданный id возвращается в таблицу.
         async with self._transaction() as session:
+            # Разделяемая блокировка не мешает одновременным операциям, но выстраивается с
+            # началом сканирования, которое берет FOR UPDATE.
+            state = await session.get(IndexStateModel, 1, with_for_update={"key_share": True})
+            if state is not None and IndexStateMapper.to_dto(state).rebuilding:
+                raise PrimitiveRefusedError(operation_id, RefusalReason.INDEX_REBUILDING, None)
             # Операция вставляется первой: одновременный повтор ждет на ее ключе и затем
             # возвращает созданную, а не упирается в уже израсходованный id.
             created = (await session.scalars(statement)).one_or_none()
@@ -753,6 +761,81 @@ class PostgresDatabase(Database):
                     delete(IndexEntryModel).where(IndexEntryModel.file_id == file_id)
                 )
             return step, recorded
+
+    async def create_index_entry(
+        self, *, entry: IndexEntryDTO, history: Collection[HistoryEntryDTO]
+    ) -> tuple[IndexEntryDTO, bool]:
+        statement = (
+            insert(IndexEntryModel)
+            .values(entry.model_dump())
+            .on_conflict_do_nothing(index_elements=[IndexEntryModel.file_id])
+            .returning(IndexEntryModel)
+        )
+        async with self._transaction() as session:
+            try:
+                created = (await session.scalars(statement)).one_or_none()
+            except IntegrityError as error:
+                if error.orig.diag.constraint_name != "uq_metadata_index_source_name":
+                    raise
+                raise PrimitiveRefusedError(None, RefusalReason.NAME_TAKEN, None) from error
+
+            if created is None:
+                existing = (
+                    await session.scalars(
+                        select(IndexEntryModel).where(IndexEntryModel.file_id == entry.file_id)
+                    )
+                ).one()
+                if existing.source != entry.source or existing.name != entry.name:
+                    raise PrimitiveRefusedError(None, RefusalReason.NAME_TAKEN, None)
+                return IndexEntryMapper.to_dto(existing), False
+
+            if history:
+                await session.execute(
+                    insert(HistoryEntryModel)
+                    .values([row.model_dump() for row in history])
+                    .on_conflict_do_nothing()
+                )
+            return IndexEntryMapper.to_dto(created), True
+
+    async def clear_index(self) -> None:
+        async with self._transaction() as session:
+            # Строки истории удаляет внешний ключ с ON DELETE CASCADE.
+            await session.execute(delete(IndexEntryModel))
+
+    async def get_index_status(self) -> IndexStatusDTO:
+        async with self._transaction() as session:
+            return await self._index_status(session)
+
+    async def start_index_rebuild(self, *, clear: bool = False) -> IndexStatusDTO:
+        async with self._transaction() as session:
+            state = await session.get(IndexStateModel, 1, with_for_update=True)
+            state.rebuilding = True
+            state.updated_at = func.now()
+            if clear:
+                await session.execute(delete(IndexEntryModel))
+            await session.flush()
+            await session.refresh(state)
+            return await self._index_status(session)
+
+    async def finish_index_rebuild(self) -> IndexStatusDTO:
+        async with self._transaction() as session:
+            state = await session.get(IndexStateModel, 1, with_for_update=True)
+            state.rebuilding = False
+            state.updated_at = func.now()
+            await session.flush()
+            await session.refresh(state)
+            return await self._index_status(session)
+
+    @staticmethod
+    async def _index_status(session: AsyncSession) -> IndexStatusDTO:
+        state = await session.get(IndexStateModel, 1)
+        has_entries = await session.scalar(
+            select(exists().where(IndexEntryModel.file_id.is_not(None)))
+        )
+        return IndexStatusDTO(
+            empty=not has_entries,
+            rebuilding=IndexStateMapper.to_dto(state).rebuilding if state is not None else False,
+        )
 
     @staticmethod
     async def _set_index_entry(

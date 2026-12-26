@@ -87,6 +87,20 @@ class LocalDiskStorage(Storage):
 
         return await self._run(list_directory)
 
+    async def list_files(self, path: str) -> list[str]:
+        def list_files() -> list[str]:
+            directory = self._root / path
+            if not directory.is_dir():
+                return []
+            files: list[str] = []
+            for current, _, names in os.walk(directory):
+                current_path = Path(current)
+                for name in names:
+                    files.append((current_path / name).relative_to(self._root).as_posix())
+            return sorted(files)
+
+        return await self._run(list_files)
+
     async def delete_partial_files(self, older_than: float) -> int:
         def delete_partial_files() -> int:
             directory = self._root / PARTIAL_DIRECTORY

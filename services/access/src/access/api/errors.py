@@ -15,6 +15,7 @@ _REJECTION_STATUS = {
     "file_too_large": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "source_not_found": status.HTTP_404_NOT_FOUND,
     "files_not_found": status.HTTP_404_NOT_FOUND,
+    "system_initializing": status.HTTP_503_SERVICE_UNAVAILABLE,
     # Проверка одноразового токена: gateway возвращает этот ответ сервису-пользователю.
     "token_invalid": status.HTTP_401_UNAUTHORIZED,
     "length_required": status.HTTP_411_LENGTH_REQUIRED,

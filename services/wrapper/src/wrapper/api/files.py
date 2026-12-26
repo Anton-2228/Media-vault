@@ -21,6 +21,7 @@ from wrapper.api.schemas import (
     FileInfo,
     FileInfoRequest,
     LeftoversCleaned,
+    MetadataFiles,
     MoveRequest,
     PathRequest,
     WriteJsonRequest,
@@ -28,7 +29,7 @@ from wrapper.api.schemas import (
 from wrapper.database.dto import OperationState
 from wrapper.database.errors import OperationNotFoundError
 from wrapper.database.interface import Database
-from wrapper.storage.interface import TEMP, TRASH
+from wrapper.storage.interface import METADATA, TEMP, TRASH
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -177,3 +178,9 @@ async def file_info(body: FileInfoRequest, storage: StorageDependency) -> FileIn
 @router.post("/storage/read")
 async def read_file(body: PathRequest, storage: StorageDependency) -> StreamingResponse:
     return StreamingResponse(await storage.read(body.path), media_type="application/octet-stream")
+
+
+@router.get("/storage/metadata-files")
+async def list_metadata_files(storage: StorageDependency) -> MetadataFiles:
+    paths = [path for path in await storage.list_files(METADATA) if path.endswith(".json")]
+    return MetadataFiles(paths=paths)

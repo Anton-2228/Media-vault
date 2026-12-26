@@ -233,6 +233,23 @@ class HistoryEntryDTO(BaseModel):
     changed_at: datetime
 
 
+class IndexStateDTO(BaseModel):
+    """Состояние построения индекса метаинформации."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    rebuilding: bool
+    updated_at: datetime
+
+
+class IndexStatusDTO(BaseModel):
+    """Пуст ли индекс и идет ли сейчас его построение сканированием."""
+
+    empty: bool
+    rebuilding: bool
+
+
 class FileName(BaseModel):
     """Источник в виде пути и имя файла с расширением: ключ и резервирования, и индекса."""
 

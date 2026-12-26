@@ -11,6 +11,7 @@ from wrapper.database.dto import (
     IndexEntryDTO,
     IndexPage,
     IndexSearch,
+    IndexStatusDTO,
     IssuedIdDTO,
     OperationBatch,
     OperationDTO,
@@ -229,6 +230,36 @@ class Database(ABC):
     async def list_sources(self, source: str | None) -> SourceListing:
         """Источники следующего уровня под `source`, склеенным через «/», а без него — верхнего
         уровня, по имени. Считается только по индексу, блокировок не учитывает."""
+
+    @abstractmethod
+    async def create_index_entry(
+        self, *, entry: IndexEntryDTO, history: Collection[HistoryEntryDTO]
+    ) -> tuple[IndexEntryDTO, bool]:
+        """Создать индексную запись и ее историю без операции и шага (при сканировании).
+
+        Возвращает запись и признак, создал ли ее этот вызов. Повтор с тем же `file_id` и той же
+        парой «источник + имя» возвращает существующую запись и ничего не меняет. Занятая пара
+        «источник + имя» другого файла или другой путь того же `file_id` получают отказ
+        `name_taken`, индекс не изменен.
+        """
+
+    @abstractmethod
+    async def clear_index(self) -> None:
+        """Очистить индекс метаинформации и историю изменений. Операции, шаги, резервирования и
+        блокировки не затрагиваются."""
+
+    @abstractmethod
+    async def get_index_status(self) -> IndexStatusDTO:
+        """Пуст ли индекс и идет ли сейчас его построение сканированием."""
+
+    @abstractmethod
+    async def start_index_rebuild(self, *, clear: bool = False) -> IndexStatusDTO:
+        """Включить признак построения индекса сканированием. С `clear=True` в той же транзакции
+        очищает индекс и историю (полное перестроение)."""
+
+    @abstractmethod
+    async def finish_index_rebuild(self) -> IndexStatusDTO:
+        """Снять признак построения индекса сканированием."""
 
     @abstractmethod
     async def complete_operation(

@@ -42,6 +42,7 @@ class FakeWrapper:
         self.listings: dict[str | None, list[dict]] = {}
         self.requests: list[httpx.Request] = []
         self.unavailable = False
+        self.rebuilding = False
         # Вызывается до ответа на каждый запрос: так тест вклинивается в ход действия. Ответ
         # хука, если он есть, заменяет ответ заглушки.
         self.before_request: Callable[[httpx.Request], httpx.Response | None] = lambda _: None
@@ -100,6 +101,10 @@ class FakeWrapper:
                 sources = self.listings.get(body["source"])
                 listing = {"exists": sources is not None, "sources": sources or []}
                 return httpx.Response(200, json=listing)
+            case "GET", ["index", "status"]:
+                return httpx.Response(
+                    200, json={"empty": not self.index_entries, "rebuilding": self.rebuilding}
+                )
             case "POST", ["storage", "file-info"]:
                 return httpx.Response(200, json={"exists": body["path"] in self.files})
             case "POST", ["storage", "read"]:
@@ -134,6 +139,8 @@ class FakeWrapper:
         return httpx.Response(200, json={"deleted": len(expired)})
 
     def _create(self, body: dict) -> httpx.Response:
+        if self.rebuilding:
+            return _refused("index_rebuilding", None)
         existing = self.operations.get(body["id"])
         if existing is not None:
             if existing["client_id"] != body["client_id"]:
