@@ -2,7 +2,7 @@
 
 Сервис авторизации: принимает заявки на регистрацию сервисов-пользователей, хранит зарегистрированные сервисы-пользователи и учетные записи администраторов, выдает и проверяет bearer-token-ы, оповещает соседние сервисы об отзыве регистрации и блокировке. Что он должен делать, определяет спецификация: раздел «МИКРОСЕРВИСЫ», пункт 5, и раздел «АВТОРИЗАЦИЯ».
 
-Сейчас реализовано (подшаги 5.1а–5.1б дорожной карты): каркас сервиса (настройки, json-логи в stdout, метрики Prometheus на `/metrics`, единая обработка ошибок), собственный PostgreSQL с миграциями Alembic и модулем базы данных, подача заявки на регистрацию и запрос статуса заявки. Рассмотрение заявок, сервисы-пользователи, администраторы и токены добавляются в подшагах 5.1в–5.1г.
+Сейчас реализовано (подшаги 5.1а–5.1в дорожной карты): каркас сервиса (настройки, json-логи в stdout, метрики Prometheus на `/metrics`, единая обработка ошибок), собственный PostgreSQL с миграциями Alembic и модулем базы данных, подача заявки на регистрацию и запрос статуса с однократной выдачей идентификатора и секрета, а также внутренний API для администратора (список заявок, одобрение, отклонение с причиной, список сервисов-пользователей). Администраторы, вход, bearer-token и режим восстановления добавляются в подшаге 5.1г.
 
 ## Запуск
 
@@ -66,8 +66,11 @@ uv run ruff format
 - `src/auth/metrics.py` — middleware подсчета запросов по шаблону маршрута и коду ответа, эндпоинт `/metrics`.
 - `src/auth/database/` — модуль базы данных с интерфейсом `AuthDatabase`, реализацией `PostgresAuthDatabase`, DTO, ORM-моделями, мапперами и исключениями.
 - `alembic/` — миграции схемы базы данных сервиса.
-- `src/auth/applications.py` — бизнес-логика заявок на регистрацию (`ApplicationsService`).
-- `src/auth/api/applications.py` — HTTP-эндпоинты подачи и проверки статуса заявки.
+- `src/auth/security.py` — генерация случайных секретов (256 бит) и соленое хеширование через `scrypt` (`SecretHasher`, `ScryptSecretHasher`).
+- `src/auth/applications.py` — бизнес-логика заявок на регистрацию, рассмотрения и однократной выдачи учетных данных (`ApplicationsService`).
+- `src/auth/clients.py` — бизнес-логика зарегистрированных сервисов-пользователей (`ClientsService`).
+- `src/auth/api/applications.py` — внешние HTTP-эндпоинты подачи и проверки статуса заявки.
+- `src/auth/api/admin.py` — внутренние HTTP-эндпоинты для сервиса администрирования (`/admin/*`).
 - `src/auth/api/schemas.py` — Pydantic-схемы запросов и ответов API.
 - `src/auth/api/dependencies.py` — зависимости FastAPI для эндпоинтов.
 - `src/auth/api/errors.py` — обработчики ошибок API (`ServiceError`, ошибки БД и `RequestValidationError` без вывода присланных значений).
@@ -103,7 +106,7 @@ uv run ruff format
 }
 ```
 
-- `409 Conflict` `{"code": "name_taken"}` — название уже занято другой ожидающей заявкой (с 5.1в также действующим сервисом-пользователем).
+- `409 Conflict` `{"code": "name_taken"}` — название уже занято ожидающей/одобренной заявкой или действующим (не отозванным) сервисом-пользователем.
 - `422 Unprocessable Content` — невалидные поля запроса.
 - `503 Service Unavailable` `{"code": "database_unavailable"}` — PostgreSQL недоступен.
 
@@ -134,8 +137,51 @@ uv run ruff format
 }
 ```
 
+- `200 OK` при первом запросе после одобрения (одной транзакцией заявка переходит в `issued`, создается сервис-пользователь со случайным UUID, секрет генерируется длиной 256 бит и в базе сохраняется только его хеш):
+
+```json
+{
+  "application_id": "2c5f9b8c-...",
+  "name": "telegram-collector",
+  "state": "issued",
+  "client_id": "9f1a4d7e-...",
+  "secret": "<случайный секрет, минимум 256 бит>"
+}
+```
+
+- `200 OK` при повторном запросе для состояния `issued` (секрет больше не возвращается):
+
+```json
+{
+  "application_id": "2c5f9b8c-...",
+  "name": "telegram-collector",
+  "state": "issued"
+}
+```
+
 - `404 Not Found` `{"code": "not_found"}` — заявка с таким id не найдена.
 - `503 Service Unavailable` `{"code": "database_unavailable"}` — PostgreSQL недоступен.
+
+### Внутренний API для администратора
+
+Маршруты `/admin/*` внутренние: gateway наружу их не открывает, к ним обращается только backend сервиса администрирования.
+
+- `GET /admin/applications` (необязательный параметр `?state=pending|approved|rejected|issued`):
+  - `200 OK`: `{"applications": [{"application_id", "name", "description", "state", "rejection_reason", "created_at", "updated_at"}, ...]}` — список заявок от новых к старым.
+- `POST /admin/applications/{application_id}/approve`:
+  - Одобряет заявку в состоянии `pending` одним условным обновлением.
+  - `200 OK`: объект заявки в состоянии `approved`.
+  - `404 Not Found` `{"code": "not_found"}` — заявка не найдена.
+  - `409 Conflict` `{"code": "invalid_state", "state": "<фактическое состояние>"}` — заявка уже не в состоянии `pending`.
+- `POST /admin/applications/{application_id}/reject`:
+  - Тело запроса: `{"reason": "..."}` (обрезается по краям, не пустое, до 2000 символов, без нулевого байта).
+  - Отклоняет заявку в состоянии `pending` одним условным обновлением; название сразу освобождается.
+  - `200 OK`: объект заявки в состоянии `rejected` с `rejection_reason`.
+  - `404 Not Found` `{"code": "not_found"}` — заявка не найдена.
+  - `409 Conflict` `{"code": "invalid_state", "state": "<фактическое состояние>"}` — заявка уже не в состоянии `pending`.
+  - `422 Unprocessable Content` — невалидная причина.
+- `GET /admin/clients` (необязательный параметр `?state=active|blocked|revoked`):
+  - `200 OK`: `{"clients": [{"client_id", "name", "description", "state", "created_at", "updated_at"}, ...]}` — список зарегистрированных сервисов-пользователей от новых к старым; хеш секрета в ответ не включается.
 
 ### Метрики
 
@@ -145,6 +191,6 @@ uv run ruff format
 
 ### Формат ошибок
 
-- Отказы сервиса (`ServiceError`, `ApplicationNotFoundError`, `ApplicationNameTakenError`, `DatabaseUnavailableError`): json-объект `{"code": "<код>", ...}` с соответствующим HTTP-статусом.
+- Отказы сервиса (`ServiceError`, `ApplicationNotFoundError`, `ApplicationNameTakenError`, `ApplicationStateConflictError`, `DatabaseUnavailableError`): json-объект `{"code": "<код>", ...}` с соответствующим HTTP-статусом.
 - Недоступность PostgreSQL: `503` `{"code": "database_unavailable"}` — отдельный статус и код, которые нельзя спутать с ошибкой запроса.
 - Ошибки валидации запроса (`422`): json-объект `{"detail": [{"type": ..., "loc": ..., "msg": ...}]}` без повторения присланных значений, чтобы секреты и пароли не попадали в ответы и логи.

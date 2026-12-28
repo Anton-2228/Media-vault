@@ -14,6 +14,14 @@ class ApplicationState(StrEnum):
     ISSUED = "issued"
 
 
+class ClientState(StrEnum):
+    """Состояния зарегистрированного сервиса-пользователя."""
+
+    ACTIVE = "active"
+    BLOCKED = "blocked"
+    REVOKED = "revoked"
+
+
 class ApplicationDTO(BaseModel):
     """Заявка на регистрацию сервиса-пользователя."""
 
@@ -24,5 +32,19 @@ class ApplicationDTO(BaseModel):
     description: str
     state: ApplicationState
     rejection_reason: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ClientDTO(BaseModel):
+    """Зарегистрированный сервис-пользователь."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    description: str
+    state: ClientState
+    secret_hash: str | None
     created_at: datetime
     updated_at: datetime

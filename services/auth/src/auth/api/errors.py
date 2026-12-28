@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from auth.database.errors import (
     ApplicationNameTakenError,
     ApplicationNotFoundError,
+    ApplicationStateConflictError,
     DatabaseUnavailableError,
 )
 
@@ -42,6 +43,15 @@ def register_error_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         logger.info("application rejected: name already taken")
         return JSONResponse({"code": "name_taken"}, status.HTTP_409_CONFLICT)
+
+    @app.exception_handler(ApplicationStateConflictError)
+    def application_state_conflict(
+        request: Request, error: ApplicationStateConflictError
+    ) -> JSONResponse:
+        return JSONResponse(
+            {"code": "invalid_state", "state": error.actual_state},
+            status.HTTP_409_CONFLICT,
+        )
 
     # Недоступность PostgreSQL — отдельный статус и код, не пересекающиеся с ошибками запроса.
     @app.exception_handler(DatabaseUnavailableError)

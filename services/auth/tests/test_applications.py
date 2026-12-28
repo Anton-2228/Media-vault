@@ -5,7 +5,6 @@ import pytest
 from conftest import unique_name
 from fastapi.testclient import TestClient
 from race import ATTEMPTS, race
-from sqlalchemy import NullPool, create_engine, text
 
 from auth.database.dto import ApplicationState
 from auth.database.mappers import ApplicationMapper
@@ -41,9 +40,7 @@ def test_get_status_of_unknown_application_returns_404(client: TestClient):
     assert response.json() == {"code": "not_found"}
 
 
-def test_get_status_of_rejected_application_returns_reason(
-    client: TestClient, database_url: str
-):
+def test_get_status_of_rejected_application_returns_reason(client: TestClient):
     name = unique_name("rejected")
     created = client.post(
         "/applications",
@@ -52,18 +49,13 @@ def test_get_status_of_rejected_application_returns_reason(
     assert created.status_code == 201
     application_id = created.json()["application_id"]
 
-    engine = create_engine(database_url, poolclass=NullPool)
-    try:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE applications SET state = 'rejected', rejection_reason = :reason "
-                    "WHERE id = :id"
-                ),
-                {"id": application_id, "reason": "Не указаны источники файлов"},
-            )
-    finally:
-        engine.dispose()
+    rejected = client.post(
+        f"/admin/applications/{application_id}/reject",
+        json={"reason": "Не указаны источники файлов"},
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["state"] == "rejected"
+    assert rejected.json()["rejection_reason"] == "Не указаны источники файлов"
 
     response = client.get(f"/applications/{application_id}")
     assert response.status_code == 200

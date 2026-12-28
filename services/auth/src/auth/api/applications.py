@@ -39,10 +39,12 @@ def get_application_status(
     application_id: UUID,
     service: ApplicationsDependency,
 ) -> ApplicationStatusResponse:
-    application = service.get_status(application_id)
+    result = service.get_status(application_id)
     return ApplicationStatusResponse(
-        application_id=application.id,
-        name=application.name,
-        state=application.state,
-        rejection_reason=application.rejection_reason,
+        application_id=result.application.id,
+        name=result.application.name,
+        state=result.application.state,
+        rejection_reason=result.application.rejection_reason,
+        client_id=result.client_id,
+        secret=result.secret,
     )

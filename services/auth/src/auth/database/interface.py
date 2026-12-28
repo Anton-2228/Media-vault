@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from uuid import UUID
 
-from auth.database.dto import ApplicationDTO
+from auth.database.dto import ApplicationDTO, ApplicationState, ClientDTO, ClientState
 
 
 class AuthDatabase(ABC):
@@ -17,9 +17,44 @@ class AuthDatabase(ABC):
     ) -> ApplicationDTO:
         """Создать заявку в состоянии «ожидает».
 
-        Бросает `ApplicationNameTakenError`, если название уже занято ожидающей заявкой.
+        Бросает `ApplicationNameTakenError`, если название занято ожидающей/одобренной
+        заявкой или действующим сервисом-пользователем.
         """
 
     @abstractmethod
     def get_application(self, application_id: UUID) -> ApplicationDTO:
         """Прочитать заявку по id. Бросает `ApplicationNotFoundError`, если ее нет."""
+
+    @abstractmethod
+    def list_applications(self, *, state: ApplicationState | None = None) -> list[ApplicationDTO]:
+        """Вернуть список заявок с необязательной фильтрацией по состоянию."""
+
+    @abstractmethod
+    def approve_application(self, application_id: UUID) -> ApplicationDTO:
+        """Одобрить ожидающую заявку одним условным обновлением.
+
+        Бросает `ApplicationNotFoundError`, если заявки нет, и
+        `ApplicationStateConflictError`, если заявка не в состоянии «ожидает».
+        """
+
+    @abstractmethod
+    def reject_application(self, application_id: UUID, *, reason: str) -> ApplicationDTO:
+        """Отклонить ожидающую заявку с причиной одним условным обновлением.
+
+        Бросает `ApplicationNotFoundError`, если заявки нет, и
+        `ApplicationStateConflictError`, если заявка не в состоянии «ожидает».
+        """
+
+    @abstractmethod
+    def issue_application(
+        self, *, application_id: UUID, client_id: UUID, secret_hash: str
+    ) -> tuple[ApplicationDTO, ClientDTO | None]:
+        """Атомарно перевести одобренную заявку в «выдана» и создать сервис-пользователь.
+
+        Если заявка уже не в состоянии «одобрена», возвращает ее текущее состояние
+        и `None` вместо клиента. Бросает `ApplicationNotFoundError`, если заявки нет.
+        """
+
+    @abstractmethod
+    def list_clients(self, *, state: ClientState | None = None) -> list[ClientDTO]:
+        """Вернуть список сервисов-пользователей с необязательной фильтрацией по состоянию."""

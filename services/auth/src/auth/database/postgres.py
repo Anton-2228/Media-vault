@@ -2,20 +2,21 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from uuid import UUID
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
-from auth.database.dto import ApplicationDTO, ApplicationState
+from auth.database.dto import ApplicationDTO, ApplicationState, ClientDTO, ClientState
 from auth.database.errors import (
     ApplicationNameTakenError,
     ApplicationNotFoundError,
+    ApplicationStateConflictError,
     DatabaseUnavailableError,
 )
 from auth.database.interface import AuthDatabase
-from auth.database.mappers import ApplicationMapper
-from auth.database.models import ApplicationModel
+from auth.database.mappers import ApplicationMapper, ClientMapper
+from auth.database.models import ApplicationModel, ClientModel
 
 
 class PostgresAuthDatabase(AuthDatabase):
@@ -54,12 +55,25 @@ class PostgresAuthDatabase(AuthDatabase):
         )
         try:
             with self._transaction() as session:
+                # Вставка идет до проверки `clients`: уникальный индекс на `applications`
+                # сериализует конкурентную выдачу одобренной заявки с тем же именем.
                 session.add(model)
                 session.flush()
+                taken_by_client = session.execute(
+                    select(1)
+                    .select_from(ClientModel)
+                    .where(
+                        ClientModel.name == name,
+                        ClientModel.state != ClientState.REVOKED,
+                    )
+                    .limit(1)
+                ).first()
+                if taken_by_client is not None:
+                    raise ApplicationNameTakenError(name)
                 session.refresh(model)
         except IntegrityError as error:
             diag = getattr(error.orig, "diag", None)
-            if getattr(diag, "constraint_name", None) != "uq_applications_pending_name":
+            if getattr(diag, "constraint_name", None) != "uq_applications_active_name":
                 raise
             raise ApplicationNameTakenError(name) from error
         return ApplicationMapper.to_dto(model)
@@ -70,3 +84,92 @@ class PostgresAuthDatabase(AuthDatabase):
         if model is None:
             raise ApplicationNotFoundError(application_id)
         return ApplicationMapper.to_dto(model)
+
+    def list_applications(self, *, state: ApplicationState | None = None) -> list[ApplicationDTO]:
+        stmt = select(ApplicationModel).order_by(
+            ApplicationModel.created_at.desc(), ApplicationModel.id.asc()
+        )
+        if state is not None:
+            stmt = stmt.where(ApplicationModel.state == state)
+        with self._transaction() as session:
+            models = session.scalars(stmt).all()
+        return [ApplicationMapper.to_dto(model) for model in models]
+
+    def _transition_pending(
+        self,
+        application_id: UUID,
+        *,
+        new_state: ApplicationState,
+        rejection_reason: str | None = None,
+    ) -> ApplicationDTO:
+        stmt = (
+            update(ApplicationModel)
+            .where(
+                ApplicationModel.id == application_id,
+                ApplicationModel.state == ApplicationState.PENDING,
+            )
+            .values(
+                state=new_state,
+                rejection_reason=rejection_reason,
+                updated_at=func.now(),
+            )
+            .returning(ApplicationModel)
+        )
+        with self._transaction() as session:
+            model = session.scalars(stmt).one_or_none()
+            if model is not None:
+                return ApplicationMapper.to_dto(model)
+            existing = session.get(ApplicationModel, application_id)
+            if existing is None:
+                raise ApplicationNotFoundError(application_id)
+            raise ApplicationStateConflictError(application_id, ApplicationState(existing.state))
+
+    def approve_application(self, application_id: UUID) -> ApplicationDTO:
+        return self._transition_pending(application_id, new_state=ApplicationState.APPROVED)
+
+    def reject_application(self, application_id: UUID, *, reason: str) -> ApplicationDTO:
+        return self._transition_pending(
+            application_id,
+            new_state=ApplicationState.REJECTED,
+            rejection_reason=reason,
+        )
+
+    def issue_application(
+        self, *, application_id: UUID, client_id: UUID, secret_hash: str
+    ) -> tuple[ApplicationDTO, ClientDTO | None]:
+        stmt = (
+            update(ApplicationModel)
+            .where(
+                ApplicationModel.id == application_id,
+                ApplicationModel.state == ApplicationState.APPROVED,
+            )
+            .values(state=ApplicationState.ISSUED, updated_at=func.now())
+            .returning(ApplicationModel)
+        )
+        with self._transaction() as session:
+            app_model = session.scalars(stmt).one_or_none()
+            if app_model is None:
+                existing = session.get(ApplicationModel, application_id)
+                if existing is None:
+                    raise ApplicationNotFoundError(application_id)
+                return ApplicationMapper.to_dto(existing), None
+
+            client_model = ClientModel(
+                id=client_id,
+                name=app_model.name,
+                description=app_model.description,
+                state=ClientState.ACTIVE,
+                secret_hash=secret_hash,
+            )
+            session.add(client_model)
+            session.flush()
+            session.refresh(client_model)
+            return ApplicationMapper.to_dto(app_model), ClientMapper.to_dto(client_model)
+
+    def list_clients(self, *, state: ClientState | None = None) -> list[ClientDTO]:
+        stmt = select(ClientModel).order_by(ClientModel.created_at.desc(), ClientModel.id.asc())
+        if state is not None:
+            stmt = stmt.where(ClientModel.state == state)
+        with self._transaction() as session:
+            models = session.scalars(stmt).all()
+        return [ClientMapper.to_dto(model) for model in models]
