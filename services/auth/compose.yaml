@@ -1,0 +1,10 @@
+x-auth-environment: &auth-environment
+  AUTH_LOG_LEVEL: ${AUTH_LOG_LEVEL:-INFO}
+
+services:
+  auth:
+    build: .
+    environment: *auth-environment
+    ports:
+      - "127.0.0.1:${AUTH_PUBLISHED_PORT:-8004}:8000"
+    restart: unless-stopped
