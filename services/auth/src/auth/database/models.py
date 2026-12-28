@@ -1,0 +1,39 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import DateTime, Index, MetaData, Text, func, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    # Имена ограничений фиксированы, чтобы миграции могли на них ссылаться.
+    metadata = MetaData(
+        naming_convention={
+            "pk": "pk_%(table_name)s",
+            "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+            "fk": "fk_%(table_name)s_%(column_0_N_name)s_%(referred_table_name)s",
+        }
+    )
+
+
+class ApplicationModel(Base):
+    """Заявка на регистрацию сервиса-пользователя."""
+
+    __tablename__ = "applications"
+    # Название уникально среди ожидающих заявок; отклоненная или выданная заявка имя не держит.
+    __table_args__ = (
+        Index(
+            "uq_applications_pending_name",
+            "name",
+            unique=True,
+            postgresql_where=text("state = 'pending'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(Text)
+    rejection_reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

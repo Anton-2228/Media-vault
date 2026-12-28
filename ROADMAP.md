@@ -60,7 +60,7 @@
   - [x] 4.4б processing: приложение Celery, задача сканирования, пауза заданий, полное перестроение
 - [ ] 5.1 auth: заявки, сервисы-пользователи, bearer-token
   - [x] 5.1а auth: каркас сервиса
-  - [ ] 5.1б auth: база, заявки: подача и статус
+  - [x] 5.1б auth: база, заявки: подача и статус
   - [ ] 5.1в auth: рассмотрение заявок, сервисы-пользователи, выдача идентификатора и секрета
   - [ ] 5.1г auth: администраторы и вход, bearer-token, проверка для gateway, режим восстановления
 - [ ] 5.2 auth: блокировка, отзыв, перевыпуск секрета, исходящие поручения
@@ -1138,6 +1138,8 @@ services/<имя>/
 - При остановленной базе сервис отвечает отказом, который нельзя спутать с ошибкой запроса.
 - Заявка с занятым названием отклоняется сразу.
 - Из двух одновременных заявок с одним названием принята ровно одна.
+
+Сделано так (5.1б): `auth-db` (PostgreSQL 18, порт 5442) и `auth-migrate` в `services/auth/compose.yaml`, Alembic (`0001_applications.py`), синхронный модуль базы данных `AuthDatabase` / `PostgresAuthDatabase` (`ApplicationDTO`, `ApplicationModel`, `ApplicationMapper`). Таблица `applications` хранит случайный UUID v4, `name`, `description`, `state`, `rejection_reason`, `created_at`, `updated_at`; уникальность имени среди ожидающих заявок держит частичный уникальный индекс `uq_applications_pending_name` (`WHERE state = 'pending'`). Эндпоинты `POST /applications` (201 / 409 `name_taken`) и `GET /applications/{application_id}` (200 с `rejection_reason` для `rejected` / 404 `not_found`); недоступность БД — 503 `database_unavailable`. Контракт — в `services/auth/README.md`.
 
 ##### 5.1в. auth: рассмотрение заявок, сервисы-пользователи, выдача идентификатора и секрета
 
