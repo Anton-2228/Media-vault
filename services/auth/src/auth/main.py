@@ -13,6 +13,7 @@ from auth.applications import ApplicationsService
 from auth.clients import ClientsService
 from auth.database.interface import AuthDatabase
 from auth.metrics import MetricsMiddleware, make_metrics_handler
+from auth.outbox import OutboxDispatcher
 from auth.security import ScryptSecretHasher, SecretHasher
 from auth.tokens import HmacTokenSigner, TokenSigner, TokensService
 
@@ -25,10 +26,13 @@ def create_app(
     recovery_mode: bool = False,
     hasher: SecretHasher | None = None,
     signer: TokenSigner | None = None,
+    outbox_dispatcher: OutboxDispatcher | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
+        if outbox_dispatcher is not None:
+            outbox_dispatcher.close()
         database.close()
 
     if signer is None:
@@ -42,7 +46,7 @@ def create_app(
     app = FastAPI(title="Media Vault: auth", lifespan=lifespan)
     app.state.database = database
     app.state.applications = ApplicationsService(database, secret_hasher)
-    app.state.clients = ClientsService(database, secret_hasher)
+    app.state.clients = ClientsService(database, secret_hasher, outbox_dispatcher=outbox_dispatcher)
     app.state.admins = AdminsService(database, secret_hasher)
     app.state.tokens = TokensService(
         database, secret_hasher, token_signer, recovery_mode=recovery_mode

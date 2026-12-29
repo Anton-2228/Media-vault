@@ -101,3 +101,10 @@ class AdminDTO(BaseModel):
     password_hash: str
     created_at: datetime
     updated_at: datetime
+
+
+class OutboxMetricsDTO(BaseModel):
+    """Срез состояния таблицы исходящих поручений для метрик Prometheus."""
+
+    counts_by_state: dict[OutboxState, int]
+    oldest_pending_age_seconds: float

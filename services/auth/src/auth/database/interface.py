@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from datetime import datetime
 from uuid import UUID
 
 from auth.database.dto import (
@@ -7,7 +8,9 @@ from auth.database.dto import (
     ApplicationState,
     ClientDTO,
     ClientState,
+    OutboxMetricsDTO,
     OutboxOrderDTO,
+    OutboxTarget,
 )
 
 
@@ -110,3 +113,31 @@ class AuthDatabase(ABC):
     @abstractmethod
     def count_applications_by_state(self) -> dict[ApplicationState, int]:
         """Вернуть количество заявок в каждом состоянии."""
+
+    @abstractmethod
+    def delete_old_applications(self, *, older_than_seconds: float) -> int:
+        """Удалить отклоненные и выданные заявки, обновленные раньше заданного срока."""
+
+    @abstractmethod
+    def list_due_outbox_orders(self, *, limit: int) -> list[OutboxOrderDTO]:
+        """Выбрать порцию ожидающих поручений с наступившим временем следующей попытки."""
+
+    @abstractmethod
+    def mark_outbox_order_delivered(self, order_id: UUID) -> OutboxOrderDTO | None:
+        """Пометить ожидающее поручение доставленным одним условным обновлением."""
+
+    @abstractmethod
+    def record_outbox_attempt_failed(
+        self, order_id: UUID, *, retry_delay: float, retry_max_delay: float
+    ) -> OutboxOrderDTO | None:
+        """Увеличить счетчик попыток и сдвинуть время следующей попытки по экспоненте."""
+
+    @abstractmethod
+    def requeue_outbox_orders_since(
+        self, since: datetime, *, target: OutboxTarget | None = None
+    ) -> list[OutboxOrderDTO]:
+        """Перевести поручения, созданные начиная с `since`, в ожидание для переотправки."""
+
+    @abstractmethod
+    def get_outbox_metrics(self) -> OutboxMetricsDTO:
+        """Вернуть число поручений по состояниям и возраст самого старого недоставленного."""

@@ -4,6 +4,7 @@ from uuid import UUID
 
 from auth.database.dto import ClientDTO, ClientState
 from auth.database.interface import AuthDatabase
+from auth.outbox import OutboxDispatcher
 from auth.security import SecretHasher
 
 logger = logging.getLogger(__name__)
@@ -12,9 +13,16 @@ logger = logging.getLogger(__name__)
 class ClientsService:
     """Бизнес-логика зарегистрированных сервисов-пользователей."""
 
-    def __init__(self, database: AuthDatabase, hasher: SecretHasher) -> None:
+    def __init__(
+        self,
+        database: AuthDatabase,
+        hasher: SecretHasher,
+        *,
+        outbox_dispatcher: OutboxDispatcher | None = None,
+    ) -> None:
         self._database = database
         self._hasher = hasher
+        self._outbox_dispatcher = outbox_dispatcher
 
     def list_clients(self, *, state: ClientState | None = None) -> list[ClientDTO]:
         """Вернуть список сервисов-пользователей с необязательным фильтром по состоянию."""
@@ -22,9 +30,11 @@ class ClientsService:
 
     def block(self, client_id: UUID) -> ClientDTO:
         """Заблокировать активный сервис-пользователь и записать поручение нотифайеру."""
-        client, _order = self._database.block_client(client_id, order_id=uuid.uuid4())
+        client, order = self._database.block_client(client_id, order_id=uuid.uuid4())
         extra = {"client_id": client.id, "actor": "admin", "action": "block"}
         logger.info("client blocked", extra=extra)
+        if self._outbox_dispatcher is not None:
+            self._outbox_dispatcher.dispatch([order])
         return client
 
     def unblock(self, client_id: UUID) -> ClientDTO:
@@ -36,7 +46,7 @@ class ClientsService:
 
     def revoke_by_admin(self, client_id: UUID, *, reason: str) -> ClientDTO:
         """Отозвать регистрацию сервиса-пользователя администратором с указанием причины."""
-        client, _orders = self._database.revoke_client(
+        client, orders = self._database.revoke_client(
             client_id,
             reason=reason,
             subscriptions_order_id=uuid.uuid4(),
@@ -44,11 +54,13 @@ class ClientsService:
         )
         extra = {"client_id": client.id, "actor": "admin", "action": "revoke", "reason": reason}
         logger.info("client revoked", extra=extra)
+        if self._outbox_dispatcher is not None:
+            self._outbox_dispatcher.dispatch(orders)
         return client
 
     def revoke_by_self(self, client_id: UUID) -> ClientDTO:
         """Отозвать регистрацию самим активным сервисом-пользователем."""
-        client, _orders = self._database.revoke_client(
+        client, orders = self._database.revoke_client(
             client_id,
             reason=None,
             subscriptions_order_id=uuid.uuid4(),
@@ -57,6 +69,8 @@ class ClientsService:
         )
         extra = {"client_id": client.id, "actor": "client", "action": "revoke"}
         logger.info("client revoked", extra=extra)
+        if self._outbox_dispatcher is not None:
+            self._outbox_dispatcher.dispatch(orders)
         return client
 
     def reissue_secret(self, client_id: UUID) -> tuple[ClientDTO, str]:

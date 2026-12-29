@@ -1,8 +1,9 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import create_engine, func, select, update
+from sqlalchemy import create_engine, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -15,6 +16,7 @@ from auth.database.dto import (
     ClientDTO,
     ClientState,
     OutboxAction,
+    OutboxMetricsDTO,
     OutboxOrderDTO,
     OutboxState,
     OutboxTarget,
@@ -328,3 +330,100 @@ class PostgresAuthDatabase(AuthDatabase):
         for state_value, count in rows:
             counts[ApplicationState(state_value)] = count
         return counts
+
+    def delete_old_applications(self, *, older_than_seconds: float) -> int:
+        with self._transaction() as session:
+            now = session.scalar(select(func.now()))
+            assert now is not None
+            stmt = delete(ApplicationModel).where(
+                ApplicationModel.state.in_((ApplicationState.REJECTED, ApplicationState.ISSUED)),
+                ApplicationModel.updated_at < now - timedelta(seconds=older_than_seconds),
+            )
+            return int(session.execute(stmt).rowcount or 0)
+
+    def list_due_outbox_orders(self, *, limit: int) -> list[OutboxOrderDTO]:
+        stmt = (
+            select(OutboxOrderModel)
+            .where(
+                OutboxOrderModel.state == OutboxState.PENDING,
+                OutboxOrderModel.next_attempt_at <= func.now(),
+            )
+            .order_by(OutboxOrderModel.next_attempt_at.asc(), OutboxOrderModel.id.asc())
+            .limit(limit)
+        )
+        with self._transaction() as session:
+            return [OutboxOrderMapper.to_dto(m) for m in session.scalars(stmt).all()]
+
+    def mark_outbox_order_delivered(self, order_id: UUID) -> OutboxOrderDTO | None:
+        stmt = (
+            update(OutboxOrderModel)
+            .where(OutboxOrderModel.id == order_id, OutboxOrderModel.state == OutboxState.PENDING)
+            .values(
+                state=OutboxState.DELIVERED,
+                attempts=OutboxOrderModel.attempts + 1,
+                delivered_at=func.now(),
+                updated_at=func.now(),
+            )
+            .returning(OutboxOrderModel)
+        )
+        with self._transaction() as session:
+            model = session.scalars(stmt).one_or_none()
+        return OutboxOrderMapper.to_dto(model) if model is not None else None
+
+    def record_outbox_attempt_failed(
+        self, order_id: UUID, *, retry_delay: float, retry_max_delay: float
+    ) -> OutboxOrderDTO | None:
+        stmt = (
+            select(OutboxOrderModel)
+            .where(OutboxOrderModel.id == order_id, OutboxOrderModel.state == OutboxState.PENDING)
+            .with_for_update()
+        )
+        with self._transaction() as session:
+            model = session.scalars(stmt).one_or_none()
+            if model is None:
+                return None
+            # После 1-й неудачи (attempts=0) ждем retry_delay, дальше интервал удваивается.
+            delay = min(retry_delay * (2 ** min(model.attempts, 60)), retry_max_delay)
+            now = session.scalar(select(func.now()))
+            assert now is not None
+            model.attempts += 1
+            model.next_attempt_at = now + timedelta(seconds=delay)
+            model.updated_at = now
+            session.flush()
+            return OutboxOrderMapper.to_dto(model)
+
+    def requeue_outbox_orders_since(
+        self, since: datetime, *, target: OutboxTarget | None = None
+    ) -> list[OutboxOrderDTO]:
+        stmt = (
+            update(OutboxOrderModel)
+            .where(OutboxOrderModel.created_at >= since)
+            .values(
+                state=OutboxState.PENDING,
+                attempts=0,
+                next_attempt_at=func.now(),
+                delivered_at=None,
+                updated_at=func.now(),
+            )
+            .returning(OutboxOrderModel)
+        )
+        if target is not None:
+            stmt = stmt.where(OutboxOrderModel.target == target)
+        with self._transaction() as session:
+            orders = [OutboxOrderMapper.to_dto(m) for m in session.scalars(stmt).all()]
+        orders.sort(key=lambda item: (item.created_at, item.id))
+        return orders
+
+    def get_outbox_metrics(self) -> OutboxMetricsDTO:
+        counts_stmt = select(OutboxOrderModel.state, func.count()).group_by(OutboxOrderModel.state)
+        oldest_stmt = select(func.min(OutboxOrderModel.created_at), func.now()).where(
+            OutboxOrderModel.state == OutboxState.PENDING
+        )
+        with self._transaction() as session:
+            rows = session.execute(counts_stmt).all()
+            oldest, now = session.execute(oldest_stmt).one()
+        counts = {state: 0 for state in OutboxState}
+        for state_value, count in rows:
+            counts[OutboxState(state_value)] = count
+        age = max(0.0, (now - oldest).total_seconds()) if oldest and now else 0.0
+        return OutboxMetricsDTO(counts_by_state=counts, oldest_pending_age_seconds=age)

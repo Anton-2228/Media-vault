@@ -1,5 +1,15 @@
+# Общие настройки HTTP-сервиса и воркера Celery.
 x-auth-environment: &auth-environment
   AUTH_DATABASE_URL: postgresql+psycopg://auth:${AUTH_DB_PASSWORD:-auth}@auth-db:5432/auth
+  AUTH_REDIS_URL: ${AUTH_REDIS_URL:-redis://redis:6379/1}
+  AUTH_SUBSCRIPTIONS_URL: ${AUTH_SUBSCRIPTIONS_URL:-http://subscriptions:8000}
+  AUTH_NOTIFIER_URL: ${AUTH_NOTIFIER_URL:-http://notifier:8000}
+  AUTH_OUTBOX_CHECK_INTERVAL: ${AUTH_OUTBOX_CHECK_INTERVAL:-10}
+  AUTH_OUTBOX_RETRY_DELAY: ${AUTH_OUTBOX_RETRY_DELAY:-30}
+  AUTH_OUTBOX_RETRY_MAX_DELAY: ${AUTH_OUTBOX_RETRY_MAX_DELAY:-600}
+  AUTH_OUTBOX_OVERDUE_THRESHOLD: ${AUTH_OUTBOX_OVERDUE_THRESHOLD:-3600}
+  AUTH_APPLICATIONS_CLEANUP_INTERVAL: ${AUTH_APPLICATIONS_CLEANUP_INTERVAL:-3600}
+  AUTH_APPLICATIONS_RETENTION_SECONDS: ${AUTH_APPLICATIONS_RETENTION_SECONDS:-2592000}
   AUTH_LOG_LEVEL: ${AUTH_LOG_LEVEL:-INFO}
 
 services:
@@ -17,11 +27,35 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  auth-worker:
+    build: .
+    environment: *auth-environment
+    # --quiet убирает стартовый баннер: он печатается мимо json-логов.
+    command: ["celery", "-A", "auth.worker", "--quiet", "worker"]
+    depends_on:
+      auth-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Ровно один экземпляр: второй beat запускал бы каждую задачу дважды.
+  auth-beat:
+    build: .
+    environment:
+      AUTH_REDIS_URL: ${AUTH_REDIS_URL:-redis://redis:6379/1}
+      AUTH_OUTBOX_CHECK_INTERVAL: ${AUTH_OUTBOX_CHECK_INTERVAL:-10}
+      AUTH_APPLICATIONS_CLEANUP_INTERVAL: ${AUTH_APPLICATIONS_CLEANUP_INTERVAL:-3600}
+      AUTH_LOG_LEVEL: ${AUTH_LOG_LEVEL:-INFO}
+    # Файл расписания — во временной директории: рабочая директория образа не пишется.
+    command:
+      ["celery", "-A", "auth.beat", "--quiet", "beat", "--schedule", "/tmp/celerybeat-schedule"]
+    restart: unless-stopped
+
   auth-migrate:
     build: .
     command: ["sh", "-c", "alembic upgrade head && python -m auth.init_admin"]
     environment:
-      <<: *auth-environment
+      AUTH_DATABASE_URL: postgresql+psycopg://auth:${AUTH_DB_PASSWORD:-auth}@auth-db:5432/auth
+      AUTH_LOG_LEVEL: ${AUTH_LOG_LEVEL:-INFO}
       AUTH_INITIAL_ADMIN_USERNAME: ${AUTH_INITIAL_ADMIN_USERNAME:-admin}
       AUTH_INITIAL_ADMIN_PASSWORD: ${AUTH_INITIAL_ADMIN_PASSWORD:-admin}
     depends_on:

@@ -63,9 +63,9 @@
   - [x] 5.1б auth: база, заявки: подача и статус
   - [x] 5.1в auth: рассмотрение заявок, сервисы-пользователи, выдача идентификатора и секрета
   - [x] 5.1г auth: администраторы и вход, bearer-token, проверка для gateway, режим восстановления
-- [ ] 5.2 auth: блокировка, отзыв, перевыпуск секрета, исходящие поручения
+- [x] 5.2 auth: блокировка, отзыв, перевыпуск секрета, исходящие поручения
   - [x] 5.2а auth: исходящие поручения, блокировка, отзыв, перевыпуск секрета
-  - [ ] 5.2б auth: доставка поручений, приложение Celery, служебная команда
+  - [x] 5.2б auth: доставка поручений, приложение Celery, служебная команда
 - [ ] 5.3 admin: backend и веб-интерфейс
   - [ ] 5.3а admin: каркас backend
   - [ ] 5.3б admin: вход, сессия, ограничение попыток входа, запросы к auth
@@ -1233,6 +1233,8 @@ services/<имя>/
 - Интервал между попытками удваивается и не превышает максимума.
 - Команда переотправляет поручения, созданные после T, в том числе доставленные.
 - Заявки старше срока удалены, ожидающие и недавние остались.
+
+Сделано так (5.2б): добавлены модуль доставки поручений (`src/auth/outbox.py`: `OutboxSender`, `HttpOutboxSender`, `OutboxDelivery`, `OutboxDispatcher`, `BackgroundOutboxDispatcher`), приложение Celery (`src/auth/tasks.py`, `worker.py`, `beat.py`, очередь `auth`, база Redis `1`, `acks_late`, пул потоков), служебная команда `python -m auth.resend_outbox --since <ISO8601> [--target subscriptions|notifier]` и контейнеры `auth-worker`, `auth-beat` в `services/auth/compose.yaml`. Сразу после коммита блокировки или отзыва `ClientsService` ставит поручения на фоновую отправку (ответ клиенту доставки не ждет). Поручения отправляются запросом `POST /internal/auth-orders` (`{"order_id", "action", "client_id", "client_name"}`) в `subscriptions` и `notifier`; при неуспехе интервал удваивается от `AUTH_OUTBOX_RETRY_DELAY` до `AUTH_OUTBOX_RETRY_MAX_DELAY` без предельного срока, а при превышении `AUTH_OUTBOX_OVERDUE_THRESHOLD` пишется `ERROR` с `client_id` и растет `auth_outbox_overdue_total`. Доставленные поручения не удаляются и остаются доступными для переотправки с момента T. Задача `auth.delete_old_applications` удаляет `rejected` и `issued` заявки старше `AUTH_APPLICATIONS_RETENTION_SECONDS`. На `/metrics` добавлены `auth_outbox_orders{state}`, `auth_outbox_oldest_pending_age_seconds` и `auth_outbox_overdue_total{target,action}`. Контракт — в `services/auth/README.md`.
 
 #### Шаг 5.3. admin: backend и веб-интерфейс
 
