@@ -68,7 +68,7 @@
   - [x] 5.2б auth: доставка поручений, приложение Celery, служебная команда
 - [ ] 5.3 admin: backend и веб-интерфейс
   - [x] 5.3а admin: каркас backend
-  - [ ] 5.3б admin: вход, сессия, ограничение попыток входа, запросы к auth
+  - [x] 5.3б admin: вход, сессия, ограничение попыток входа, запросы к auth
   - [ ] 5.3в admin: React-приложение, вход и заявки
   - [ ] 5.3г admin: сервисы-пользователи в интерфейсе
 - [ ] 6.1 subscriptions: подписки и формирование уведомлений
@@ -1269,6 +1269,8 @@ services/<имя>/
 - Вход с верным паролем открывает сессию, запрос без сессии отклоняется.
 - Шестая неудачная попытка входа за минуту блокирует адрес.
 - В логах backend нет секрета и пароля.
+
+Сделано так (5.3б): добавлен синхронный клиент внутреннего API `auth` (`src/admin/auth_client.py`: `AuthClient`, `HttpAuthClient`, собственные модели контракта `AdminIdentity`, `Application`, `Client`, `ReissuedSecret` с `secret` скрытым из `repr`, игнорирование незнакомых полей и маппинг статусов `401/404/409/422/5xx`), менеджер сессий (`src/admin/sessions.py`: `SessionManager`, `HmacSessionManager` на подписанной HMAC-SHA-256 HttpOnly cookie с отзывом при выходе), ограничитель попыток входа (`src/admin/rate_limit.py`: `LoginRateLimiter`, `InMemoryLoginRateLimiter` — до 5 неудачных попыток за 60 с, шестая блокирует адрес на 15 мин с `429` и `Retry-After`, сбои `auth` не засчитываются), маршруты `/api/auth/{login,logout,me}`, `/api/applications*`, `/api/clients*` (`src/admin/api/routes.py`, `schemas.py`, `errors.py`) и метрика `admin_login_attempts_total`. Перевыпущенный секрет отдается с `Cache-Control: no-store`, не сохраняется и не попадает в логи. Настройки (`ADMIN_AUTH_URL`, `ADMIN_SESSION_KEY`, параметры сессии и лимита) добавлены в `settings.py`, `compose.yaml`, `.env.example`, корневой `.env.example` и `services/admin/README.md`.
 
 ##### 5.3в. admin: React-приложение, вход и заявки
 

@@ -4,16 +4,22 @@ import logging
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from admin.api.errors import ServiceError
 from admin.logs import JsonFormatter
 from admin.main import create_app
 from admin.settings import Settings
 
+TEST_SESSION_KEY = SecretStr("test-admin-session-signing-key-32b!")
+
+
+def make_settings(**overrides) -> Settings:
+    return Settings(session_key=TEST_SESSION_KEY, **overrides)
+
 
 def test_metrics_count_requests_by_route_template_and_status():
-    with TestClient(create_app(Settings())) as client:
+    with TestClient(create_app(make_settings())) as client:
         response = client.get("/metrics")
         assert response.status_code == 200
 
@@ -25,7 +31,7 @@ def test_metrics_count_requests_by_route_template_and_status():
 
 
 def test_unmatched_route_uses_unmatched_label():
-    with TestClient(create_app(Settings())) as client:
+    with TestClient(create_app(make_settings())) as client:
         response = client.get("/no-such-route/12345")
         assert response.status_code == 404
 
@@ -37,7 +43,7 @@ def test_unmatched_route_uses_unmatched_label():
 
 
 def test_service_error_returns_code_and_details():
-    app: FastAPI = create_app(Settings())
+    app: FastAPI = create_app(make_settings())
 
     @app.get("/test-error")
     def fail() -> None:
@@ -50,7 +56,7 @@ def test_service_error_returns_code_and_details():
 
 
 def test_validation_error_does_not_leak_input_values(caplog: pytest.LogCaptureFixture):
-    app: FastAPI = create_app(Settings())
+    app: FastAPI = create_app(make_settings())
 
     class Body(BaseModel):
         count: int
@@ -85,9 +91,23 @@ def test_settings_read_admin_env_prefix(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ADMIN_HOST", "0.0.0.0")
     monkeypatch.setenv("ADMIN_PORT", "8080")
     monkeypatch.setenv("ADMIN_LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("ADMIN_AUTH_URL", "http://auth-custom:9000")
+    monkeypatch.setenv("ADMIN_SESSION_KEY", "x" * 32)
+    monkeypatch.setenv("ADMIN_SESSION_TTL", "1800")
+    monkeypatch.setenv("ADMIN_SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setenv("ADMIN_LOGIN_MAX_FAILURES", "3")
+    monkeypatch.setenv("ADMIN_LOGIN_WINDOW_SECONDS", "30")
+    monkeypatch.setenv("ADMIN_LOGIN_BLOCK_SECONDS", "300")
 
     settings = Settings()
 
     assert settings.host == "0.0.0.0"
     assert settings.port == 8080
     assert settings.log_level == "DEBUG"
+    assert settings.auth_url == "http://auth-custom:9000"
+    assert settings.session_key.get_secret_value() == "x" * 32
+    assert settings.session_ttl == 1800
+    assert settings.session_cookie_secure is True
+    assert settings.login_max_failures == 3
+    assert settings.login_window_seconds == 30.0
+    assert settings.login_block_seconds == 300.0

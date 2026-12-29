@@ -5,6 +5,7 @@ description = "Media Vault: backend сервиса администрирова�
 requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.168.0",
+    "httpx2>=2.18.1",
     "prometheus-client>=0.26.0",
     "pydantic-settings>=2.16.4",
     "uvicorn>=0.56.0",
@@ -25,7 +26,6 @@ select = ["E", "F", "I", "UP", "B"]
 
 [dependency-groups]
 dev = [
-    "httpx2>=2.18.1",
     "pytest>=9.2.0",
     "ruff>=0.17.7",
 ]
