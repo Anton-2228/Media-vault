@@ -114,12 +114,38 @@ class ClientAdminResponse(BaseModel):
     name: str
     description: str
     state: ClientState
+    revocation_reason: str | None
     created_at: datetime
     updated_at: datetime
 
     @classmethod
     def from_dto(cls, dto: ClientDTO) -> ClientAdminResponse:
-        return cls(client_id=dto.id, **dto.model_dump(exclude={"id", "secret_hash"}))
+        return cls(
+            client_id=dto.id, **dto.model_dump(exclude={"id", "secret_hash", "token_version"})
+        )
+
+
+class RevokeClientRequest(BaseModel):
+    """Запрос администратора на отзыв регистрации сервиса-пользователя с причиной."""
+
+    reason: Annotated[str, AfterValidator(_validate_reason)]
+
+
+class ReissueSecretResponse(BaseModel):
+    """Ответ с новым секретом сервиса-пользователя. Секрет возвращается ровно один раз."""
+
+    client_id: UUID
+    name: str
+    state: ClientState
+    secret: str
+
+
+class SelfRevokeResponse(BaseModel):
+    """Подтверждение отзыва регистрации самим сервисом-пользователем."""
+
+    client_id: UUID
+    name: str
+    state: ClientState
 
 
 class ClientsListResponse(BaseModel):

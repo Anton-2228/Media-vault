@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from auth.admins import AdminsService
 from auth.api.admin import router as admin_router
 from auth.api.applications import router as applications_router
+from auth.api.clients import router as clients_router
 from auth.api.errors import register_error_handlers
 from auth.api.tokens import router as tokens_router
 from auth.applications import ApplicationsService
@@ -41,13 +42,14 @@ def create_app(
     app = FastAPI(title="Media Vault: auth", lifespan=lifespan)
     app.state.database = database
     app.state.applications = ApplicationsService(database, secret_hasher)
-    app.state.clients = ClientsService(database)
+    app.state.clients = ClientsService(database, secret_hasher)
     app.state.admins = AdminsService(database, secret_hasher)
     app.state.tokens = TokensService(
         database, secret_hasher, token_signer, recovery_mode=recovery_mode
     )
     app.add_middleware(MetricsMiddleware)
     app.include_router(applications_router)
+    app.include_router(clients_router)
     app.include_router(admin_router)
     app.include_router(tokens_router)
     app.add_api_route("/metrics", make_metrics_handler(database), include_in_schema=False)

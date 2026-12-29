@@ -9,6 +9,8 @@ from auth.database.errors import (
     ApplicationNameTakenError,
     ApplicationNotFoundError,
     ApplicationStateConflictError,
+    ClientNotFoundError,
+    ClientStateConflictError,
     DatabaseUnavailableError,
 )
 from auth.tokens import TokenRejectedError
@@ -50,12 +52,16 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(TokenRejectedError)
     def token_rejected(request: Request, error: TokenRejectedError) -> JSONResponse:
         status_code = _TOKEN_REJECTION_STATUS.get(error.code, status.HTTP_401_UNAUTHORIZED)
-        return JSONResponse({"code": error.code}, status_code)
+        return JSONResponse({"code": error.code} | error.details, status_code)
 
     @app.exception_handler(ApplicationNotFoundError)
     def application_not_found(
         request: Request, error: ApplicationNotFoundError
     ) -> JSONResponse:
+        return JSONResponse({"code": "not_found"}, status.HTTP_404_NOT_FOUND)
+
+    @app.exception_handler(ClientNotFoundError)
+    def client_not_found(request: Request, error: ClientNotFoundError) -> JSONResponse:
         return JSONResponse({"code": "not_found"}, status.HTTP_404_NOT_FOUND)
 
     @app.exception_handler(ApplicationNameTakenError)
@@ -69,6 +75,13 @@ def register_error_handlers(app: FastAPI) -> None:
     def application_state_conflict(
         request: Request, error: ApplicationStateConflictError
     ) -> JSONResponse:
+        return JSONResponse(
+            {"code": "invalid_state", "state": error.actual_state},
+            status.HTTP_409_CONFLICT,
+        )
+
+    @app.exception_handler(ClientStateConflictError)
+    def client_state_conflict(request: Request, error: ClientStateConflictError) -> JSONResponse:
         return JSONResponse(
             {"code": "invalid_state", "state": error.actual_state},
             status.HTTP_409_CONFLICT,

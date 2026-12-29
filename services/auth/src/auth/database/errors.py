@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from auth.database.dto import ApplicationState
+from auth.database.dto import ApplicationState, ClientState
 
 
 class DatabaseUnavailableError(Exception):
@@ -29,4 +29,21 @@ class ApplicationStateConflictError(Exception):
     def __init__(self, application_id: UUID, actual_state: ApplicationState) -> None:
         super().__init__(f"application {application_id} is in state {actual_state}")
         self.application_id = application_id
+        self.actual_state = actual_state
+
+
+class ClientNotFoundError(Exception):
+    """Сервис-пользователь с указанным id не найден."""
+
+    def __init__(self, client_id: UUID) -> None:
+        super().__init__(f"client {client_id} not found")
+        self.client_id = client_id
+
+
+class ClientStateConflictError(Exception):
+    """Запрошенное действие недоступно для текущего состояния сервиса-пользователя."""
+
+    def __init__(self, client_id: UUID, actual_state: ClientState) -> None:
+        super().__init__(f"client {client_id} is in state {actual_state}")
+        self.client_id = client_id
         self.actual_state = actual_state

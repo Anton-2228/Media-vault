@@ -64,7 +64,7 @@
   - [x] 5.1в auth: рассмотрение заявок, сервисы-пользователи, выдача идентификатора и секрета
   - [x] 5.1г auth: администраторы и вход, bearer-token, проверка для gateway, режим восстановления
 - [ ] 5.2 auth: блокировка, отзыв, перевыпуск секрета, исходящие поручения
-  - [ ] 5.2а auth: исходящие поручения, блокировка, отзыв, перевыпуск секрета
+  - [x] 5.2а auth: исходящие поручения, блокировка, отзыв, перевыпуск секрета
   - [ ] 5.2б auth: доставка поручений, приложение Celery, служебная команда
 - [ ] 5.3 admin: backend и веб-интерфейс
   - [ ] 5.3а admin: каркас backend
@@ -1212,6 +1212,8 @@ services/<имя>/
 - После разблокировки сервис-пользователь получает новый токен.
 - После отзыва название может занять новая заявка, идентификатор новый.
 - Перевыпущенный секрет действует, прежний нет.
+
+Сделано так (5.2а): миграция `0004_outbox_and_revocation_reason.py` добавила столбец `clients.revocation_reason` и таблицу `outbox_orders` (`OutboxOrderDTO`, `OutboxOrderModel`, `OutboxOrderMapper`, `OutboxTarget`, `OutboxAction`, `OutboxState`, частичный индекс `ix_outbox_orders_pending_next_attempt` и индекс `ix_outbox_orders_created_at`). Методы `AuthDatabase` (`block_client`, `unblock_client`, `revoke_client`, `reissue_client_secret`) и `ClientsService` выполняют переходы условным `UPDATE` в одной транзакции с записью исходящих поручений (одно `notifier/block` при блокировке, два `subscriptions/revoke` и `notifier/revoke` при отзыве), увеличивают `token_version` при блокировке, отзыве и перевыпуске секрета, удаляют `secret_hash` и освобождают имя при отзыве, пишут `INFO`-лог с `client_id` и `actor` (`admin` или `client`). В `POST /tokens` для отозванного клиента возвращается `403 client_revoked` с полем `reason` (если отзыв выполнен администратором). Эндпоинты: `POST /admin/clients/{client_id}/block`, `/unblock`, `/revoke`, `/reissue-secret` и `POST /clients/me/revoke` (по `Authorization: Bearer`). Контракт — в `services/auth/README.md`.
 
 ##### 5.2б. auth: доставка поручений, приложение Celery, служебная команда
 

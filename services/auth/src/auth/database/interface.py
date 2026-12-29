@@ -1,7 +1,14 @@
 from abc import ABC, abstractmethod
 from uuid import UUID
 
-from auth.database.dto import AdminDTO, ApplicationDTO, ApplicationState, ClientDTO, ClientState
+from auth.database.dto import (
+    AdminDTO,
+    ApplicationDTO,
+    ApplicationState,
+    ClientDTO,
+    ClientState,
+    OutboxOrderDTO,
+)
 
 
 class AuthDatabase(ABC):
@@ -62,6 +69,30 @@ class AuthDatabase(ABC):
     @abstractmethod
     def get_client(self, client_id: UUID) -> ClientDTO | None:
         """Прочитать сервис-пользователь по id или вернуть None, если его нет."""
+
+    @abstractmethod
+    def block_client(self, client_id: UUID, *, order_id: UUID) -> tuple[ClientDTO, OutboxOrderDTO]:
+        """Атомарно заблокировать активный сервис-пользователь и создать поручение нотифайеру."""
+
+    @abstractmethod
+    def unblock_client(self, client_id: UUID) -> ClientDTO:
+        """Разблокировать заблокированный сервис-пользователь одним условным обновлением."""
+
+    @abstractmethod
+    def revoke_client(
+        self,
+        client_id: UUID,
+        *,
+        reason: str | None,
+        subscriptions_order_id: UUID,
+        notifier_order_id: UUID,
+        require_active: bool = False,
+    ) -> tuple[ClientDTO, list[OutboxOrderDTO]]:
+        """Атомарно отозвать регистрацию сервиса-пользователя и создать два поручения."""
+
+    @abstractmethod
+    def reissue_client_secret(self, client_id: UUID, *, secret_hash: str) -> ClientDTO:
+        """Заменить хеш секрета и увеличить версию токена для неотозванного клиента."""
 
     @abstractmethod
     def create_admin_if_absent(

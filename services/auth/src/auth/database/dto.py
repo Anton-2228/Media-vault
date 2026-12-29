@@ -22,6 +22,27 @@ class ClientState(StrEnum):
     REVOKED = "revoked"
 
 
+class OutboxTarget(StrEnum):
+    """Сервис-получатель исходящего поручения."""
+
+    SUBSCRIPTIONS = "subscriptions"
+    NOTIFIER = "notifier"
+
+
+class OutboxAction(StrEnum):
+    """Событие, о котором сервис авторизации оповещает соседний сервис."""
+
+    REVOKE = "revoke"
+    BLOCK = "block"
+
+
+class OutboxState(StrEnum):
+    """Состояние доставки исходящего поручения."""
+
+    PENDING = "pending"
+    DELIVERED = "delivered"
+
+
 class ApplicationDTO(BaseModel):
     """Заявка на регистрацию сервиса-пользователя."""
 
@@ -46,7 +67,26 @@ class ClientDTO(BaseModel):
     description: str
     state: ClientState
     secret_hash: str | None
+    revocation_reason: str | None = None
     token_version: int = 1
+    created_at: datetime
+    updated_at: datetime
+
+
+class OutboxOrderDTO(BaseModel):
+    """Исходящее поручение соседнему сервису об отзыве или блокировке."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    target: OutboxTarget
+    action: OutboxAction
+    client_id: UUID
+    client_name: str
+    state: OutboxState
+    attempts: int
+    next_attempt_at: datetime
+    delivered_at: datetime | None
     created_at: datetime
     updated_at: datetime
 

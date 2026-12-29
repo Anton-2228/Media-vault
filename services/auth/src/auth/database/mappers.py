@@ -1,5 +1,5 @@
-from auth.database.dto import AdminDTO, ApplicationDTO, ClientDTO
-from auth.database.models import AdminModel, ApplicationModel, ClientModel
+from auth.database.dto import AdminDTO, ApplicationDTO, ClientDTO, OutboxOrderDTO
+from auth.database.models import AdminModel, ApplicationModel, ClientModel, OutboxOrderModel
 
 
 class ApplicationMapper:
@@ -24,3 +24,11 @@ class AdminMapper:
     @staticmethod
     def to_dto(model: AdminModel) -> AdminDTO:
         return AdminDTO.model_validate(model)
+
+
+class OutboxOrderMapper:
+    """Преобразование между ORM-моделью и DTO исходящего поручения."""
+
+    @staticmethod
+    def to_dto(model: OutboxOrderModel) -> OutboxOrderDTO:
+        return OutboxOrderDTO.model_validate(model)

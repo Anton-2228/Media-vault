@@ -10,7 +10,9 @@ from auth.api.schemas import (
     ApplicationsListResponse,
     ClientAdminResponse,
     ClientsListResponse,
+    ReissueSecretResponse,
     RejectApplicationRequest,
+    RevokeClientRequest,
 )
 from auth.database.dto import ApplicationState, ClientState
 
@@ -60,3 +62,30 @@ def list_clients(
 ) -> ClientsListResponse:
     clients = service.list_clients(state=state)
     return ClientsListResponse(clients=[ClientAdminResponse.from_dto(item) for item in clients])
+
+
+@router.post("/clients/{client_id}/block", response_model=ClientAdminResponse)
+def block_client(client_id: UUID, service: ClientsDependency) -> ClientAdminResponse:
+    return ClientAdminResponse.from_dto(service.block(client_id))
+
+
+@router.post("/clients/{client_id}/unblock", response_model=ClientAdminResponse)
+def unblock_client(client_id: UUID, service: ClientsDependency) -> ClientAdminResponse:
+    return ClientAdminResponse.from_dto(service.unblock(client_id))
+
+
+@router.post("/clients/{client_id}/revoke", response_model=ClientAdminResponse)
+def revoke_client(
+    client_id: UUID,
+    body: RevokeClientRequest,
+    service: ClientsDependency,
+) -> ClientAdminResponse:
+    return ClientAdminResponse.from_dto(service.revoke_by_admin(client_id, reason=body.reason))
+
+
+@router.post("/clients/{client_id}/reissue-secret", response_model=ReissueSecretResponse)
+def reissue_client_secret(client_id: UUID, service: ClientsDependency) -> ReissueSecretResponse:
+    client, secret = service.reissue_secret(client_id)
+    return ReissueSecretResponse(
+        client_id=client.id, name=client.name, state=client.state, secret=secret
+    )

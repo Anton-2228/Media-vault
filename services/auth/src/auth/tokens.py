@@ -70,9 +70,10 @@ class TokenExpiredError(InvalidTokenError):
 class TokenRejectedError(Exception):
     """Отказ в выдаче или проверке bearer-token-а с кодом причины для ответа API."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, details: dict[str, object] | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.details = details or {}
 
 
 class TokenSigner(ABC):
@@ -163,7 +164,12 @@ class TokensService:
             self._hasher.verify(secret, DUMMY_SCRYPT_HASH)
             self._fail_issue(client_id, "invalid_credentials")
         if client.state == ClientState.REVOKED:
-            self._fail_issue(client_id, "client_revoked")
+            details = (
+                {"reason": client.revocation_reason}
+                if client.revocation_reason is not None
+                else None
+            )
+            self._fail_issue(client_id, "client_revoked", details=details)
         if client.secret_hash is None or not self._hasher.verify(secret, client.secret_hash):
             self._fail_issue(client_id, "invalid_credentials")
         if client.state == ClientState.BLOCKED:
@@ -208,10 +214,12 @@ class TokensService:
             self._fail_verify("invalid_token")
         return token
 
-    def _fail_issue(self, client_id: UUID, reason: str) -> NoReturn:
+    def _fail_issue(
+        self, client_id: UUID, reason: str, *, details: dict[str, object] | None = None
+    ) -> NoReturn:
         TOKEN_ISSUE_FAILURES.labels(reason).inc()
         logger.warning("token issuance failed", extra={"client_id": client_id, "reason": reason})
-        raise TokenRejectedError(reason)
+        raise TokenRejectedError(reason, details=details)
 
     def _fail_verify(
         self, reason: str, *, client_id: UUID | None = None, code: str = "token_invalid"

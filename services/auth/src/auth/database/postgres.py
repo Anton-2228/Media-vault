@@ -8,16 +8,33 @@ from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
-from auth.database.dto import AdminDTO, ApplicationDTO, ApplicationState, ClientDTO, ClientState
+from auth.database.dto import (
+    AdminDTO,
+    ApplicationDTO,
+    ApplicationState,
+    ClientDTO,
+    ClientState,
+    OutboxAction,
+    OutboxOrderDTO,
+    OutboxState,
+    OutboxTarget,
+)
 from auth.database.errors import (
     ApplicationNameTakenError,
     ApplicationNotFoundError,
     ApplicationStateConflictError,
+    ClientNotFoundError,
+    ClientStateConflictError,
     DatabaseUnavailableError,
 )
 from auth.database.interface import AuthDatabase
-from auth.database.mappers import AdminMapper, ApplicationMapper, ClientMapper
-from auth.database.models import AdminModel, ApplicationModel, ClientModel
+from auth.database.mappers import (
+    AdminMapper,
+    ApplicationMapper,
+    ClientMapper,
+    OutboxOrderMapper,
+)
+from auth.database.models import AdminModel, ApplicationModel, ClientModel, OutboxOrderModel
 
 
 class PostgresAuthDatabase(AuthDatabase):
@@ -179,6 +196,105 @@ class PostgresAuthDatabase(AuthDatabase):
         with self._transaction() as session:
             model = session.get(ClientModel, client_id)
         return ClientMapper.to_dto(model) if model is not None else None
+
+    def _update_client(
+        self, session: Session, client_id: UUID, state_condition: object, **values: object
+    ) -> ClientModel:
+        stmt = (
+            update(ClientModel)
+            .where(ClientModel.id == client_id, state_condition)  # type: ignore[arg-type]
+            .values(updated_at=func.now(), **values)
+            .returning(ClientModel)
+        )
+        client = session.scalars(stmt).one_or_none()
+        if client is not None:
+            return client
+        existing = session.get(ClientModel, client_id)
+        if existing is None:
+            raise ClientNotFoundError(client_id)
+        raise ClientStateConflictError(client_id, ClientState(existing.state))
+
+    @staticmethod
+    def _record_orders(
+        session: Session, client: ClientModel, items: list[tuple[UUID, OutboxTarget, OutboxAction]]
+    ) -> list[OutboxOrderDTO]:
+        orders = [
+            OutboxOrderModel(
+                id=order_id,
+                target=target,
+                action=action,
+                client_id=client.id,
+                client_name=client.name,
+                state=OutboxState.PENDING,
+                attempts=0,
+                delivered_at=None,
+            )
+            for order_id, target, action in items
+        ]
+        session.add_all(orders)
+        session.flush()
+        for order in orders:
+            session.refresh(order)
+        return [OutboxOrderMapper.to_dto(order) for order in orders]
+
+    def block_client(self, client_id: UUID, *, order_id: UUID) -> tuple[ClientDTO, OutboxOrderDTO]:
+        with self._transaction() as session:
+            client = self._update_client(
+                session,
+                client_id,
+                ClientModel.state == ClientState.ACTIVE,
+                state=ClientState.BLOCKED,
+                token_version=ClientModel.token_version + 1,
+            )
+            items = [(order_id, OutboxTarget.NOTIFIER, OutboxAction.BLOCK)]
+            return ClientMapper.to_dto(client), self._record_orders(session, client, items)[0]
+
+    def unblock_client(self, client_id: UUID) -> ClientDTO:
+        with self._transaction() as session:
+            cond = ClientModel.state == ClientState.BLOCKED
+            client = self._update_client(session, client_id, cond, state=ClientState.ACTIVE)
+            return ClientMapper.to_dto(client)
+
+    def revoke_client(
+        self,
+        client_id: UUID,
+        *,
+        reason: str | None,
+        subscriptions_order_id: UUID,
+        notifier_order_id: UUID,
+        require_active: bool = False,
+    ) -> tuple[ClientDTO, list[OutboxOrderDTO]]:
+        cond = (
+            ClientModel.state == ClientState.ACTIVE
+            if require_active
+            else ClientModel.state != ClientState.REVOKED
+        )
+        with self._transaction() as session:
+            client = self._update_client(
+                session,
+                client_id,
+                cond,
+                state=ClientState.REVOKED,
+                secret_hash=None,
+                revocation_reason=reason,
+                token_version=ClientModel.token_version + 1,
+            )
+            items = [
+                (subscriptions_order_id, OutboxTarget.SUBSCRIPTIONS, OutboxAction.REVOKE),
+                (notifier_order_id, OutboxTarget.NOTIFIER, OutboxAction.REVOKE),
+            ]
+            return ClientMapper.to_dto(client), self._record_orders(session, client, items)
+
+    def reissue_client_secret(self, client_id: UUID, *, secret_hash: str) -> ClientDTO:
+        with self._transaction() as session:
+            client = self._update_client(
+                session,
+                client_id,
+                ClientModel.state != ClientState.REVOKED,
+                secret_hash=secret_hash,
+                token_version=ClientModel.token_version + 1,
+            )
+            return ClientMapper.to_dto(client)
 
     def create_admin_if_absent(
         self, *, admin_id: UUID, username: str, password_hash: str
