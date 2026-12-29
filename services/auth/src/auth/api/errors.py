@@ -4,14 +4,24 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from auth.admins import AdminInvalidCredentialsError
 from auth.database.errors import (
     ApplicationNameTakenError,
     ApplicationNotFoundError,
     ApplicationStateConflictError,
     DatabaseUnavailableError,
 )
+from auth.tokens import TokenRejectedError
 
 logger = logging.getLogger(__name__)
+
+_TOKEN_REJECTION_STATUS = {
+    "invalid_credentials": status.HTTP_401_UNAUTHORIZED,
+    "token_invalid": status.HTTP_401_UNAUTHORIZED,
+    "client_blocked": status.HTTP_403_FORBIDDEN,
+    "client_revoked": status.HTTP_403_FORBIDDEN,
+    "recovery_mode": status.HTTP_503_SERVICE_UNAVAILABLE,
+}
 
 
 class ServiceError(Exception):
@@ -30,6 +40,17 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ServiceError)
     def service_error(request: Request, error: ServiceError) -> JSONResponse:
         return JSONResponse({"code": error.code} | error.details, error.status_code)
+
+    @app.exception_handler(AdminInvalidCredentialsError)
+    def admin_invalid_credentials(
+        request: Request, error: AdminInvalidCredentialsError
+    ) -> JSONResponse:
+        return JSONResponse({"code": "invalid_credentials"}, status.HTTP_401_UNAUTHORIZED)
+
+    @app.exception_handler(TokenRejectedError)
+    def token_rejected(request: Request, error: TokenRejectedError) -> JSONResponse:
+        status_code = _TOKEN_REJECTION_STATUS.get(error.code, status.HTTP_401_UNAUTHORIZED)
+        return JSONResponse({"code": error.code}, status_code)
 
     @app.exception_handler(ApplicationNotFoundError)
     def application_not_found(

@@ -1,13 +1,15 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel
+from pydantic import AfterValidator, BaseModel, Field
 
-from auth.database.dto import ApplicationDTO, ApplicationState, ClientDTO, ClientState
+from auth.database.dto import AdminDTO, ApplicationDTO, ApplicationState, ClientDTO, ClientState
 
 _MAX_NAME_LENGTH = 128
 _MAX_TEXT_LENGTH = 2000
+_MAX_PASSWORD_LENGTH = 256
+_MAX_SECRET_LENGTH = 512
 
 
 def _validate_name(value: str) -> str:
@@ -38,6 +40,16 @@ def _validate_description(value: str) -> str:
 
 def _validate_reason(value: str) -> str:
     return _validate_text(value, "reason")
+
+
+def _validate_password(value: str) -> str:
+    if not value:
+        raise ValueError("password must not be empty")
+    if len(value) > _MAX_PASSWORD_LENGTH:
+        raise ValueError(f"password must be at most {_MAX_PASSWORD_LENGTH} characters")
+    if "\x00" in value:
+        raise ValueError("password must not contain null bytes")
+    return value
 
 
 class SubmitApplicationRequest(BaseModel):
@@ -114,3 +126,36 @@ class ClientsListResponse(BaseModel):
     """Список зарегистрированных сервисов-пользователей во внутреннем API."""
 
     clients: list[ClientAdminResponse]
+
+
+class AdminLoginRequest(BaseModel):
+    """Запрос входа администратора из backend сервиса администрирования."""
+
+    username: Annotated[str, AfterValidator(_validate_name)]
+    password: Annotated[str, AfterValidator(_validate_password)]
+
+
+class AdminLoginResponse(BaseModel):
+    """Подтверждение успешного входа администратора."""
+
+    admin_id: UUID
+    username: str
+
+    @classmethod
+    def from_dto(cls, dto: AdminDTO) -> AdminLoginResponse:
+        return cls(admin_id=dto.id, username=dto.username)
+
+
+class IssueTokenRequest(BaseModel):
+    """Запрос выдачи bearer-token-а по идентификатору и секрету сервиса-пользователя."""
+
+    client_id: UUID
+    secret: str = Field(min_length=1, max_length=_MAX_SECRET_LENGTH)
+
+
+class IssueTokenResponse(BaseModel):
+    """Выданный bearer-token и время его истечения."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: datetime

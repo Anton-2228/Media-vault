@@ -1,13 +1,40 @@
+import logging
 import time
+from collections.abc import Callable
 
 from fastapi import Response
-from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from auth.database.dto import ApplicationState
+from auth.database.errors import DatabaseUnavailableError
+from auth.database.interface import AuthDatabase
+
+logger = logging.getLogger(__name__)
 
 REQUEST_DURATION = Histogram(
     "http_request_duration_seconds",
     "Duration of HTTP requests. The _count series is the number of requests.",
     ["method", "endpoint", "status"],
+)
+TOKENS_ISSUED = Counter(
+    "auth_tokens_issued_total",
+    "Bearer tokens issued to registered client services.",
+)
+TOKEN_ISSUE_FAILURES = Counter(
+    "auth_token_issue_failures_total",
+    "Failed attempts to obtain a bearer token, by reason.",
+    ["reason"],
+)
+TOKEN_VERIFY_FAILURES = Counter(
+    "auth_token_verify_failures_total",
+    "Failed bearer token verifications, by reason.",
+    ["reason"],
+)
+APPLICATIONS_BY_STATE = Gauge(
+    "auth_applications",
+    "Number of registration applications by state.",
+    ["state"],
 )
 
 
@@ -42,5 +69,17 @@ class MetricsMiddleware:
             )
 
 
-def metrics() -> Response:
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+def make_metrics_handler(database: AuthDatabase) -> Callable[[], Response]:
+    """Вернуть обработчик `/metrics`, обновляющий счетчик заявок по состояниям из БД."""
+
+    def metrics() -> Response:
+        try:
+            counts = database.count_applications_by_state()
+        except DatabaseUnavailableError as error:
+            logger.error("failed to refresh application state metrics", exc_info=error)
+        else:
+            for state in ApplicationState:
+                APPLICATIONS_BY_STATE.labels(state.value).set(counts.get(state, 0))
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+    return metrics

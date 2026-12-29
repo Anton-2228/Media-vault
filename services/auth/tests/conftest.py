@@ -12,6 +12,7 @@ from auth.database.postgres import PostgresAuthDatabase
 from auth.main import create_app
 
 POSTGRES_IMAGE = "postgres:18-alpine"
+TEST_TOKEN_KEY = b"test-auth-token-signing-key-at-least-32-bytes"
 
 
 def migrate(database_url: str) -> None:
@@ -31,7 +32,7 @@ def database_url() -> Iterator[str]:
 
 @pytest.fixture(scope="session")
 def client(database_url: str) -> Iterator[TestClient]:
-    app = create_app(PostgresAuthDatabase(database_url))
+    app = create_app(PostgresAuthDatabase(database_url), token_key=TEST_TOKEN_KEY)
     with TestClient(app) as test_client:
         yield test_client
 

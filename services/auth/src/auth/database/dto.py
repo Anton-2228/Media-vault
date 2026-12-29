@@ -46,5 +46,18 @@ class ClientDTO(BaseModel):
     description: str
     state: ClientState
     secret_hash: str | None
+    token_version: int = 1
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminDTO(BaseModel):
+    """Учетная запись администратора системы."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    username: str
+    password_hash: str
     created_at: datetime
     updated_at: datetime

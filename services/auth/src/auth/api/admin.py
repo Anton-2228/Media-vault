@@ -2,8 +2,10 @@ from uuid import UUID
 
 from fastapi import APIRouter
 
-from auth.api.dependencies import ApplicationsDependency, ClientsDependency
+from auth.api.dependencies import AdminsDependency, ApplicationsDependency, ClientsDependency
 from auth.api.schemas import (
+    AdminLoginRequest,
+    AdminLoginResponse,
     ApplicationAdminResponse,
     ApplicationsListResponse,
     ClientAdminResponse,
@@ -13,6 +15,12 @@ from auth.api.schemas import (
 from auth.database.dto import ApplicationState, ClientState
 
 router = APIRouter(prefix="/admin")
+
+
+@router.post("/login", response_model=AdminLoginResponse)
+def admin_login(body: AdminLoginRequest, service: AdminsDependency) -> AdminLoginResponse:
+    admin = service.authenticate(username=body.username, password=body.password)
+    return AdminLoginResponse.from_dto(admin)
 
 
 @router.get("/applications", response_model=ApplicationsListResponse)

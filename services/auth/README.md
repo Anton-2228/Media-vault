@@ -2,13 +2,13 @@
 
 Сервис авторизации: принимает заявки на регистрацию сервисов-пользователей, хранит зарегистрированные сервисы-пользователи и учетные записи администраторов, выдает и проверяет bearer-token-ы, оповещает соседние сервисы об отзыве регистрации и блокировке. Что он должен делать, определяет спецификация: раздел «МИКРОСЕРВИСЫ», пункт 5, и раздел «АВТОРИЗАЦИЯ».
 
-Сейчас реализовано (подшаги 5.1а–5.1в дорожной карты): каркас сервиса (настройки, json-логи в stdout, метрики Prometheus на `/metrics`, единая обработка ошибок), собственный PostgreSQL с миграциями Alembic и модулем базы данных, подача заявки на регистрацию и запрос статуса с однократной выдачей идентификатора и секрета, а также внутренний API для администратора (список заявок, одобрение, отклонение с причиной, список сервисов-пользователей). Администраторы, вход, bearer-token и режим восстановления добавляются в подшаге 5.1г.
+Сейчас реализовано (шаг 5.1 дорожной карты целиком, подшаги 5.1а–5.1г): каркас сервиса, собственный PostgreSQL с миграциями Alembic и модулем базы данных, подача и проверка статуса заявки с однократной выдачей идентификатора и секрета, учетные записи администраторов и вход, внутренний API для администратора (`/admin/*`), выдача подписанных HMAC-SHA-256 bearer-token-ов (`POST /tokens`), проверка bearer-token-ов для gateway (`/ext-authz/bearer`), режим восстановления и метрики Prometheus. Блокировка, отзыв регистрации, перевыпуск секрета и исходящие поручения добавляются на шаге 5.2.
 
 ## Запуск
 
 Все команды выполняются из этой директории.
 
-Собственным compose (поднимает `auth-db`, применяет миграции `auth-migrate` и запускает `auth`):
+Собственным compose (поднимает `auth-db`, применяет миграции и создает первого администратора в `auth-migrate`, запускает `auth`):
 
 ```
 docker compose up -d
@@ -20,10 +20,15 @@ docker compose up -d
 
 ```
 AUTH_DATABASE_URL=postgresql+psycopg://auth:auth@127.0.0.1:5442/auth uv run alembic upgrade head
-AUTH_DATABASE_URL=postgresql+psycopg://auth:auth@127.0.0.1:5442/auth uv run python -m auth
+AUTH_DATABASE_URL=postgresql+psycopg://auth:auth@127.0.0.1:5442/auth \
+  AUTH_INITIAL_ADMIN_USERNAME=admin AUTH_INITIAL_ADMIN_PASSWORD=admin \
+  uv run python -m auth.init_admin
+AUTH_DATABASE_URL=postgresql+psycopg://auth:auth@127.0.0.1:5442/auth \
+  AUTH_TOKEN_KEY=media-vault-auth-dev-token-signing-key \
+  uv run python -m auth
 ```
 
-По умолчанию слушает `http://127.0.0.1:8000`.
+По умолчанию слушает `http://127.0.0.1:8000`. Повторный запуск `python -m auth.init_admin` идемпотентен: если администратор с таким именем уже есть, он не меняется.
 
 В составе всей системы: `docker compose up -d` в корне репозитория.
 
@@ -35,9 +40,19 @@ AUTH_DATABASE_URL=postgresql+psycopg://auth:auth@127.0.0.1:5442/auth uv run pyth
 |---|---|---|
 | `AUTH_DATABASE_URL` | обязательная | Адрес PostgreSQL (`postgresql+psycopg://...`) |
 | `AUTH_DATABASE_CONNECT_TIMEOUT` | `5` | Таймаут подключения к PostgreSQL, секунды |
+| `AUTH_TOKEN_KEY` | обязательная | Ключ подписи bearer-token-ов (HMAC-SHA-256), не короче 32 байт |
+| `AUTH_TOKEN_TTL` | `3600` | Срок жизни bearer-token-а, секунды |
+| `AUTH_RECOVERY_MODE` | `false` | Режим восстановления после отката БД: отклоняет выдачу и проверку токенов, оставляя внутренний API администратора рабочим |
 | `AUTH_HOST` | `127.0.0.1` | Адрес, на котором слушает сервис. В образе `0.0.0.0` |
 | `AUTH_PORT` | `8000` | Порт, на котором слушает сервис |
 | `AUTH_LOG_LEVEL` | `INFO` | Уровень логов |
+
+Команда создания первого администратора (`python -m auth.init_admin`) дополнительно читает:
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `AUTH_INITIAL_ADMIN_USERNAME` | не задана | Имя первого администратора (в `compose.yaml` по умолчанию `admin`) |
+| `AUTH_INITIAL_ADMIN_PASSWORD` | не задана | Пароль первого администратора (в `compose.yaml` по умолчанию `admin`) |
 
 Подставляются только в `compose.yaml`:
 
@@ -63,17 +78,19 @@ uv run ruff format
 
 - `src/auth/settings.py` — настройки из переменных окружения `AUTH_*`.
 - `src/auth/logs.py` — json-логи в stdout.
-- `src/auth/metrics.py` — middleware подсчета запросов по шаблону маршрута и коду ответа, эндпоинт `/metrics`.
+- `src/auth/metrics.py` — middleware подсчета запросов и метрики Prometheus (`/metrics`).
 - `src/auth/database/` — модуль базы данных с интерфейсом `AuthDatabase`, реализацией `PostgresAuthDatabase`, DTO, ORM-моделями, мапперами и исключениями.
 - `alembic/` — миграции схемы базы данных сервиса.
 - `src/auth/security.py` — генерация случайных секретов (256 бит) и соленое хеширование через `scrypt` (`SecretHasher`, `ScryptSecretHasher`).
 - `src/auth/applications.py` — бизнес-логика заявок на регистрацию, рассмотрения и однократной выдачи учетных данных (`ApplicationsService`).
 - `src/auth/clients.py` — бизнес-логика зарегистрированных сервисов-пользователей (`ClientsService`).
+- `src/auth/admins.py` — учетные записи администраторов, идемпотентное создание первого администратора и вход (`AdminsService`).
+- `src/auth/init_admin.py` — CLI-точка входа `python -m auth.init_admin` для создания первого администратора при развертывании.
+- `src/auth/tokens.py` — подпись и проверка bearer-token-ов (`TokenSigner`, `HmacTokenSigner`) и логика выдачи/проверки с учетом режима восстановления (`TokensService`).
 - `src/auth/api/applications.py` — внешние HTTP-эндпоинты подачи и проверки статуса заявки.
+- `src/auth/api/tokens.py` — выдача bearer-token-ов (`POST /tokens`) и проверка для gateway (`/ext-authz/bearer`).
 - `src/auth/api/admin.py` — внутренние HTTP-эндпоинты для сервиса администрирования (`/admin/*`).
-- `src/auth/api/schemas.py` — Pydantic-схемы запросов и ответов API.
-- `src/auth/api/dependencies.py` — зависимости FastAPI для эндпоинтов.
-- `src/auth/api/errors.py` — обработчики ошибок API (`ServiceError`, ошибки БД и `RequestValidationError` без вывода присланных значений).
+- `src/auth/api/schemas.py`, `dependencies.py`, `errors.py` — Pydantic-схемы, зависимости и единые обработчики ошибок API без утечки секретов и паролей.
 - `src/auth/main.py`, `src/auth/__main__.py` — сборка приложения FastAPI и точка входа `python -m auth`.
 
 ## Контракты
@@ -95,17 +112,7 @@ uv run ruff format
 
 Ответы:
 
-- `201 Created`:
-
-```json
-{
-  "application_id": "2c5f9b8c-...",
-  "name": "telegram-collector",
-  "state": "pending",
-  "created_at": "2026-12-28T19:00:00Z"
-}
-```
-
+- `201 Created`: `{"application_id", "name", "state": "pending", "created_at"}`.
 - `409 Conflict` `{"code": "name_taken"}` — название уже занято ожидающей/одобренной заявкой или действующим (не отозванным) сервисом-пользователем.
 - `422 Unprocessable Content` — невалидные поля запроса.
 - `503 Service Unavailable` `{"code": "database_unavailable"}` — PostgreSQL недоступен.
@@ -116,81 +123,95 @@ uv run ruff format
 
 Ответы:
 
-- `200 OK` для состояния `pending`:
+- `200 OK` для `pending`: `{"application_id", "name", "state": "pending"}`.
+- `200 OK` для `rejected`: `{"application_id", "name", "state": "rejected", "rejection_reason": "..."}`.
+- `200 OK` при первом запросе после одобрения (одной транзакцией заявка переходит в `issued`, создается сервис-пользователь со случайным UUID, секрет длиной 256 бит возвращается один раз и хранится в БД только как хеш): `{"application_id", "name", "state": "issued", "client_id", "secret"}`.
+- `200 OK` при повторном запросе для `issued`: `{"application_id", "name", "state": "issued"}`.
+- `404 Not Found` `{"code": "not_found"}` — заявка не найдена.
+- `503 Service Unavailable` `{"code": "database_unavailable"}` — PostgreSQL недоступен.
+
+### Выдача bearer-token
+
+`POST /tokens` (без bearer-token). Секрет передается только в теле запроса. Блокировки `client_id` после неудачных попыток нет.
+
+Тело запроса:
 
 ```json
 {
-  "application_id": "2c5f9b8c-...",
-  "name": "telegram-collector",
-  "state": "pending"
-}
-```
-
-- `200 OK` для состояния `rejected`:
-
-```json
-{
-  "application_id": "2c5f9b8c-...",
-  "name": "telegram-collector",
-  "state": "rejected",
-  "rejection_reason": "Не указаны источники файлов"
-}
-```
-
-- `200 OK` при первом запросе после одобрения (одной транзакцией заявка переходит в `issued`, создается сервис-пользователь со случайным UUID, секрет генерируется длиной 256 бит и в базе сохраняется только его хеш):
-
-```json
-{
-  "application_id": "2c5f9b8c-...",
-  "name": "telegram-collector",
-  "state": "issued",
   "client_id": "9f1a4d7e-...",
-  "secret": "<случайный секрет, минимум 256 бит>"
+  "secret": "<секрет сервиса-пользователя>"
 }
 ```
 
-- `200 OK` при повторном запросе для состояния `issued` (секрет больше не возвращается):
+Ответы:
+
+- `200 OK`:
 
 ```json
 {
-  "application_id": "2c5f9b8c-...",
-  "name": "telegram-collector",
-  "state": "issued"
+  "access_token": "<подписанный HMAC-SHA-256 токен>",
+  "token_type": "bearer",
+  "expires_at": "2026-12-28T23:00:00Z"
 }
 ```
 
-- `404 Not Found` `{"code": "not_found"}` — заявка с таким id не найдена.
+- `401 Unauthorized` `{"code": "invalid_credentials"}` — неизвестный `client_id` или неверный секрет (пишется `WARNING` с `client_id` и растет `auth_token_issue_failures_total`).
+- `403 Forbidden` `{"code": "client_blocked"}` — сервис-пользователь заблокирован.
+- `403 Forbidden` `{"code": "client_revoked"}` — регистрация сервиса-пользователя отозвана.
+- `503 Service Unavailable` `{"code": "recovery_mode"}` — сервис запущен в режиме восстановления.
+- `503 Service Unavailable` `{"code": "database_unavailable"}` — PostgreSQL недоступен.
+
+### Проверка bearer-token для gateway (ext_authz)
+
+`ANY /ext-authz/bearer` и `ANY /ext-authz/bearer/{path:path}` (поддерживает все HTTP-методы, чтобы Envoy Gateway мог пересылать исходный метод и путь с `pathPrefix: /ext-authz/bearer`).
+
+Входящий заголовок: `Authorization: Bearer <access_token>`.
+
+Поддельные и протухшие токены отбрасываются по подписи и сроку без обращения к PostgreSQL. Для токена с верной подписью проверяется, что сервис-пользователь в базе активен (`state == active`) и его `token_version` совпадает с версией в токене.
+
+Ответы:
+
+- `200 OK` (пустое тело) с тремя заголовками, которые gateway ставит на запрос к внутреннему сервису (имена согласованы с `services/access/README.md`):
+  - `X-Client-Id` — UUID сервиса-пользователя;
+  - `X-Client-Name` — текущее название сервиса-пользователя в percent-кодировке UTF-8;
+  - `X-Client-Token-Expires-At` — время протухания токена в формате ISO 8601 UTC (`...Z`).
+- `401 Unauthorized` `{"code": "token_invalid"}` — токен отсутствует, невалиден, протух, клиент заблокирован/отозван или версия токена устарела.
+- `503 Service Unavailable` `{"code": "recovery_mode"}` — сервис в режиме восстановления.
 - `503 Service Unavailable` `{"code": "database_unavailable"}` — PostgreSQL недоступен.
 
 ### Внутренний API для администратора
 
-Маршруты `/admin/*` внутренние: gateway наружу их не открывает, к ним обращается только backend сервиса администрирования.
+Маршруты `/admin/*` внутренние: gateway наружу их не открывает, к ним обращается только backend сервиса администрирования. В режиме восстановления (`AUTH_RECOVERY_MODE=true`) эти маршруты продолжают работать.
 
+- `POST /admin/login`:
+  - Тело запроса: `{"username": "admin", "password": "..."}`.
+  - `200 OK`: `{"admin_id": "...", "username": "admin"}`.
+  - `401 Unauthorized` `{"code": "invalid_credentials"}` — неверное имя пользователя или пароль.
+  - `422 Unprocessable Content` — пустые или невалидные поля (пароль в ответ и логи не попадает).
 - `GET /admin/applications` (необязательный параметр `?state=pending|approved|rejected|issued`):
   - `200 OK`: `{"applications": [{"application_id", "name", "description", "state", "rejection_reason", "created_at", "updated_at"}, ...]}` — список заявок от новых к старым.
 - `POST /admin/applications/{application_id}/approve`:
   - Одобряет заявку в состоянии `pending` одним условным обновлением.
-  - `200 OK`: объект заявки в состоянии `approved`.
-  - `404 Not Found` `{"code": "not_found"}` — заявка не найдена.
-  - `409 Conflict` `{"code": "invalid_state", "state": "<фактическое состояние>"}` — заявка уже не в состоянии `pending`.
+  - `200 OK` / `404 not_found` / `409 invalid_state`.
 - `POST /admin/applications/{application_id}/reject`:
   - Тело запроса: `{"reason": "..."}` (обрезается по краям, не пустое, до 2000 символов, без нулевого байта).
   - Отклоняет заявку в состоянии `pending` одним условным обновлением; название сразу освобождается.
-  - `200 OK`: объект заявки в состоянии `rejected` с `rejection_reason`.
-  - `404 Not Found` `{"code": "not_found"}` — заявка не найдена.
-  - `409 Conflict` `{"code": "invalid_state", "state": "<фактическое состояние>"}` — заявка уже не в состоянии `pending`.
-  - `422 Unprocessable Content` — невалидная причина.
+  - `200 OK` / `404 not_found` / `409 invalid_state` / `422`.
 - `GET /admin/clients` (необязательный параметр `?state=active|blocked|revoked`):
   - `200 OK`: `{"clients": [{"client_id", "name", "description", "state", "created_at", "updated_at"}, ...]}` — список зарегистрированных сервисов-пользователей от новых к старым; хеш секрета в ответ не включается.
 
 ### Метрики
 
-`GET /metrics` — метрики в формате Prometheus:
+`GET /metrics` — метрики в формате Prometheus (продолжает отвечать `200 OK` даже при недоступности БД):
 
-- `http_request_duration_seconds` (`method`, `endpoint`, `status`) — количество и длительность HTTP-запросов по шаблону маршрута и коду ответа.
+- `http_request_duration_seconds` (`method`, `endpoint`, `status`) — количество и длительность HTTP-запросов по шаблону маршрута и коду ответа;
+- `auth_tokens_issued_total` — количество выданных bearer-token-ов;
+- `auth_token_issue_failures_total` (`reason`) — неудачные попытки получить bearer-token;
+- `auth_token_verify_failures_total` (`reason`) — неудачные проверки bearer-token-ов;
+- `auth_applications` (`state`) — текущее количество заявок в каждом состоянии (`pending`, `approved`, `rejected`, `issued`).
 
 ### Формат ошибок
 
-- Отказы сервиса (`ServiceError`, `ApplicationNotFoundError`, `ApplicationNameTakenError`, `ApplicationStateConflictError`, `DatabaseUnavailableError`): json-объект `{"code": "<код>", ...}` с соответствующим HTTP-статусом.
+- Отказы сервиса: json-объект `{"code": "<код>", ...}` с соответствующим HTTP-статусом.
 - Недоступность PostgreSQL: `503` `{"code": "database_unavailable"}` — отдельный статус и код, которые нельзя спутать с ошибкой запроса.
 - Ошибки валидации запроса (`422`): json-объект `{"detail": [{"type": ..., "loc": ..., "msg": ...}]}` без повторения присланных значений, чтобы секреты и пароли не попадали в ответы и логи.

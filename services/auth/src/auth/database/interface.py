@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from uuid import UUID
 
-from auth.database.dto import ApplicationDTO, ApplicationState, ClientDTO, ClientState
+from auth.database.dto import AdminDTO, ApplicationDTO, ApplicationState, ClientDTO, ClientState
 
 
 class AuthDatabase(ABC):
@@ -58,3 +58,24 @@ class AuthDatabase(ABC):
     @abstractmethod
     def list_clients(self, *, state: ClientState | None = None) -> list[ClientDTO]:
         """Вернуть список сервисов-пользователей с необязательной фильтрацией по состоянию."""
+
+    @abstractmethod
+    def get_client(self, client_id: UUID) -> ClientDTO | None:
+        """Прочитать сервис-пользователь по id или вернуть None, если его нет."""
+
+    @abstractmethod
+    def create_admin_if_absent(
+        self, *, admin_id: UUID, username: str, password_hash: str
+    ) -> tuple[AdminDTO, bool]:
+        """Идемпотентно создать администратора, если учетной записи с таким именем еще нет.
+
+        Возвращает `(admin, created)`: `created=False`, если администратор уже существовал.
+        """
+
+    @abstractmethod
+    def get_admin_by_username(self, username: str) -> AdminDTO | None:
+        """Найти администратора по имени пользователя или вернуть None."""
+
+    @abstractmethod
+    def count_applications_by_state(self) -> dict[ApplicationState, int]:
+        """Вернуть количество заявок в каждом состоянии."""

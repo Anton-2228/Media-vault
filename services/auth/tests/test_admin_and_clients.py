@@ -315,6 +315,7 @@ def test_client_mapper_converts_model_to_dto():
         description="Описание",
         state="active",
         secret_hash="scrypt$16384$8$1$salt$digest",
+        token_version=1,
         created_at=now,
         updated_at=now,
     )
@@ -326,5 +327,6 @@ def test_client_mapper_converts_model_to_dto():
     assert dto.description == "Описание"
     assert dto.state == ClientState.ACTIVE
     assert dto.secret_hash == "scrypt$16384$8$1$salt$digest"
+    assert dto.token_version == 1
     assert dto.created_at == now
     assert dto.updated_at == now

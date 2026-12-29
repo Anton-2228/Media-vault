@@ -3,11 +3,12 @@ from contextlib import contextmanager
 from uuid import UUID
 
 from sqlalchemy import create_engine, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
-from auth.database.dto import ApplicationDTO, ApplicationState, ClientDTO, ClientState
+from auth.database.dto import AdminDTO, ApplicationDTO, ApplicationState, ClientDTO, ClientState
 from auth.database.errors import (
     ApplicationNameTakenError,
     ApplicationNotFoundError,
@@ -15,8 +16,8 @@ from auth.database.errors import (
     DatabaseUnavailableError,
 )
 from auth.database.interface import AuthDatabase
-from auth.database.mappers import ApplicationMapper, ClientMapper
-from auth.database.models import ApplicationModel, ClientModel
+from auth.database.mappers import AdminMapper, ApplicationMapper, ClientMapper
+from auth.database.models import AdminModel, ApplicationModel, ClientModel
 
 
 class PostgresAuthDatabase(AuthDatabase):
@@ -173,3 +174,41 @@ class PostgresAuthDatabase(AuthDatabase):
         with self._transaction() as session:
             models = session.scalars(stmt).all()
         return [ClientMapper.to_dto(model) for model in models]
+
+    def get_client(self, client_id: UUID) -> ClientDTO | None:
+        with self._transaction() as session:
+            model = session.get(ClientModel, client_id)
+        return ClientMapper.to_dto(model) if model is not None else None
+
+    def create_admin_if_absent(
+        self, *, admin_id: UUID, username: str, password_hash: str
+    ) -> tuple[AdminDTO, bool]:
+        stmt = (
+            pg_insert(AdminModel)
+            .values(id=admin_id, username=username, password_hash=password_hash)
+            .on_conflict_do_nothing(index_elements=[AdminModel.username])
+            .returning(AdminModel)
+        )
+        with self._transaction() as session:
+            created = session.scalars(stmt).one_or_none()
+            if created is not None:
+                return AdminMapper.to_dto(created), True
+            existing = session.scalars(
+                select(AdminModel).where(AdminModel.username == username)
+            ).one()
+            return AdminMapper.to_dto(existing), False
+
+    def get_admin_by_username(self, username: str) -> AdminDTO | None:
+        stmt = select(AdminModel).where(AdminModel.username == username)
+        with self._transaction() as session:
+            model = session.scalars(stmt).one_or_none()
+        return AdminMapper.to_dto(model) if model is not None else None
+
+    def count_applications_by_state(self) -> dict[ApplicationState, int]:
+        stmt = select(ApplicationModel.state, func.count()).group_by(ApplicationModel.state)
+        with self._transaction() as session:
+            rows = session.execute(stmt).all()
+        counts = {state: 0 for state in ApplicationState}
+        for state_value, count in rows:
+            counts[ApplicationState(state_value)] = count
+        return counts

@@ -10,6 +10,11 @@ _SALT_BYTES = 16
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P, _SCRYPT_DKLEN = 16384, 8, 1, 32
 _SCRYPT_MAXMEM = 32 * 1024 * 1024
 _ALGORITHM = "scrypt"
+# Фиктивный хеш для выравнивания времени ответа при несуществующем пользователе/клиенте.
+DUMMY_SCRYPT_HASH = (
+    f"{_ALGORITHM}${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}"
+    "$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+)
 
 
 class SecretHasher(ABC):

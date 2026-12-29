@@ -4,7 +4,7 @@ import logging
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from conftest import POSTGRES_IMAGE, migrate, unique_name
+from conftest import POSTGRES_IMAGE, TEST_TOKEN_KEY, migrate, unique_name
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -29,7 +29,7 @@ def test_migrations_produce_the_schema_the_models_describe(database_url: str):
 def test_stopped_database_gives_database_unavailable():
     postgres = PostgresContainer(POSTGRES_IMAGE, driver="psycopg").start()
     database = PostgresAuthDatabase(postgres.get_connection_url(), connect_timeout=2)
-    with TestClient(create_app(database)) as test_client:
+    with TestClient(create_app(database, token_key=TEST_TOKEN_KEY)) as test_client:
         try:
             migrate(postgres.get_connection_url())
             # В пуле теперь есть соединение, которое умрет вместе с базой.
@@ -51,6 +51,9 @@ def test_stopped_database_gives_database_unavailable():
         ):
             assert response.status_code == 503
             assert response.json() == {"code": "database_unavailable"}
+
+        # /metrics продолжает отвечать 200 даже при недоступной БД.
+        assert test_client.get("/metrics").status_code == 200
 
 
 def test_metrics_count_requests_by_route_template_and_status(client: TestClient):
@@ -82,7 +85,7 @@ def test_unmatched_route_uses_unmatched_label(client: TestClient):
 
 
 def test_service_error_returns_code_and_details(database_url: str):
-    app: FastAPI = create_app(PostgresAuthDatabase(database_url))
+    app: FastAPI = create_app(PostgresAuthDatabase(database_url), token_key=TEST_TOKEN_KEY)
 
     @app.get("/test-error")
     def fail() -> None:
@@ -97,7 +100,7 @@ def test_service_error_returns_code_and_details(database_url: str):
 def test_validation_error_does_not_leak_input_values(
     database_url: str, caplog: pytest.LogCaptureFixture
 ):
-    app: FastAPI = create_app(PostgresAuthDatabase(database_url))
+    app: FastAPI = create_app(PostgresAuthDatabase(database_url), token_key=TEST_TOKEN_KEY)
 
     class Body(BaseModel):
         count: int
@@ -131,6 +134,9 @@ def test_log_record_is_json_with_client_id():
 def test_settings_read_auth_env_prefix(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("AUTH_DATABASE_URL", "postgresql+psycopg://auth:auth@localhost:5442/auth")
     monkeypatch.setenv("AUTH_DATABASE_CONNECT_TIMEOUT", "10")
+    monkeypatch.setenv("AUTH_TOKEN_KEY", "x" * 32)
+    monkeypatch.setenv("AUTH_TOKEN_TTL", "1800")
+    monkeypatch.setenv("AUTH_RECOVERY_MODE", "true")
     monkeypatch.setenv("AUTH_HOST", "0.0.0.0")
     monkeypatch.setenv("AUTH_PORT", "8080")
     monkeypatch.setenv("AUTH_LOG_LEVEL", "DEBUG")
@@ -139,6 +145,9 @@ def test_settings_read_auth_env_prefix(monkeypatch: pytest.MonkeyPatch):
 
     assert settings.database_url == "postgresql+psycopg://auth:auth@localhost:5442/auth"
     assert settings.database_connect_timeout == 10
+    assert settings.token_key.get_secret_value() == "x" * 32
+    assert settings.token_ttl == 1800
+    assert settings.recovery_mode is True
     assert settings.host == "0.0.0.0"
     assert settings.port == 8080
     assert settings.log_level == "DEBUG"

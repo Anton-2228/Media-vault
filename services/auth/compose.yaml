@@ -5,7 +5,11 @@ x-auth-environment: &auth-environment
 services:
   auth:
     build: .
-    environment: *auth-environment
+    environment:
+      <<: *auth-environment
+      AUTH_TOKEN_KEY: ${AUTH_TOKEN_KEY:-media-vault-auth-dev-token-signing-key}
+      AUTH_TOKEN_TTL: ${AUTH_TOKEN_TTL:-3600}
+      AUTH_RECOVERY_MODE: ${AUTH_RECOVERY_MODE:-false}
     ports:
       - "127.0.0.1:${AUTH_PUBLISHED_PORT:-8004}:8000"
     depends_on:
@@ -15,8 +19,11 @@ services:
 
   auth-migrate:
     build: .
-    command: ["alembic", "upgrade", "head"]
-    environment: *auth-environment
+    command: ["sh", "-c", "alembic upgrade head && python -m auth.init_admin"]
+    environment:
+      <<: *auth-environment
+      AUTH_INITIAL_ADMIN_USERNAME: ${AUTH_INITIAL_ADMIN_USERNAME:-admin}
+      AUTH_INITIAL_ADMIN_PASSWORD: ${AUTH_INITIAL_ADMIN_PASSWORD:-admin}
     depends_on:
       auth-db:
         condition: service_healthy
