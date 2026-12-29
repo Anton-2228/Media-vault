@@ -6,4 +6,5 @@ include:
   - services/access/compose.yaml
   - services/processing/compose.yaml
   - services/auth/compose.yaml
+  - services/admin/compose.yaml
   - services/seafile/compose.yaml

@@ -1,0 +1,11 @@
+# Общие настройки сервиса администрирования.
+x-admin-environment: &admin-environment
+  ADMIN_LOG_LEVEL: ${ADMIN_LOG_LEVEL:-INFO}
+
+services:
+  admin:
+    build: .
+    environment: *admin-environment
+    ports:
+      - "127.0.0.1:${ADMIN_PUBLISHED_PORT:-8007}:8000"
+    restart: unless-stopped
