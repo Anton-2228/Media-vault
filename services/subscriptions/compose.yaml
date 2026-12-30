@@ -1,0 +1,11 @@
+# Настройки сервиса подписок при запуске через Docker Compose.
+x-subscriptions-environment: &subscriptions-environment
+  SUBSCRIPTIONS_LOG_LEVEL: ${SUBSCRIPTIONS_LOG_LEVEL:-INFO}
+
+services:
+  subscriptions:
+    build: .
+    environment: *subscriptions-environment
+    ports:
+      - "127.0.0.1:${SUBSCRIPTIONS_PUBLISHED_PORT:-8005}:8000"
+    restart: unless-stopped
