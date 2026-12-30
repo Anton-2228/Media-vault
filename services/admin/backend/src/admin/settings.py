@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -10,6 +12,8 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"
+    # Директория собранного React-приложения (должна содержать index.html).
+    static_dir: Path | None = None
     # Адрес внутреннего API сервиса авторизации и таймаут запросов к нему, секунды.
     auth_url: str = "http://auth:8000"
     auth_timeout: float = Field(10.0, gt=0)

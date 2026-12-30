@@ -2,7 +2,12 @@
 
 Сервис администрирования: веб-интерфейс для администратора системы (рассмотрение заявок на регистрацию сервисов-пользователей, просмотр зарегистрированных сервисов-пользователей, блокировка, разблокировка, отзыв регистрации и перевыпуск секретов). Собственной бизнес-логики и базы данных не содержит — все действия выполняет запросами во внутренний API сервиса `auth`. Что он должен делать, определяет спецификация: раздел «МИКРОСЕРВИСЫ», пункт 12.
 
-Сейчас реализовано (подшаги 5.3а и 5.3б дорожной карты): backend в `backend/` — настройки из переменных окружения `ADMIN_*`, json-логи в stdout, метрики Prometheus на `/metrics`, единая обработка ошибок API без утечки присланных значений, синхронный клиент внутреннего API `auth` с собственными моделями контракта, вход и подписанные HttpOnly-сессии администратора, ограничение попыток входа (не более 5 неудачных за минуту с одного адреса, шестая блокирует адрес на 15 минут) и проксирование всех действий администратора в `auth` без сохранения и логирования перевыпущенного секрета. React-приложение в `frontend/` добавляется в подшагах 5.3в и 5.3г.
+Сейчас реализовано (подшаги 5.3а–5.3в дорожной карты):
+
+- backend в `backend/` — настройки из переменных окружения `ADMIN_*`, json-логи в stdout, метрики Prometheus на `/metrics`, единая обработка ошибок API без утечки присланных значений, синхронный клиент внутреннего API `auth` с собственными моделями контракта, вход и подписанные HttpOnly-сессии администратора, ограничение попыток входа (не более 5 неудачных за минуту с одного адреса, шестая блокирует адрес на 15 минут), проксирование всех действий администратора в `auth` без сохранения и логирования перевыпущенного секрета, а также раздача собранного React-приложения как статики (`ADMIN_STATIC_DIR`) с SPA-фоллбэком;
+- веб-интерфейс в `frontend/` (React + TypeScript + Vite) — сборка включена в `Dockerfile`, реализованы экраны входа и списка заявок с фильтрацией по статусу, просмотром названия, описания и даты подачи, одобрением и отклонением с причиной. Браузер обращается только к `/api/*` своего backend.
+
+Экраны управления сервисами-пользователями добавляются в подшаге 5.3г.
 
 ## Запуск
 
@@ -14,15 +19,16 @@ docker compose up -d
 
 Сервис слушает `http://127.0.0.1:8007`. Если порт занят, его меняет переменная: `ADMIN_PUBLISHED_PORT=18007 docker compose up -d`. При отдельном запуске без `auth` сервис стартует, отдает `/metrics` и отвечает `503 auth_unavailable` на запросы, требующие обращения к `auth`.
 
-Как python-приложение (из директории `services/admin/backend/`):
+Как python-приложение (предварительно собрать статику в `services/admin/frontend/` командой `npm ci && npm run build`, затем из `services/admin/backend/`):
 
 ```
 ADMIN_SESSION_KEY=media-vault-admin-dev-session-signing-key \
   ADMIN_AUTH_URL=http://127.0.0.1:8004 \
+  ADMIN_STATIC_DIR=../frontend/dist \
   uv run python -m admin
 ```
 
-По умолчанию слушает `http://127.0.0.1:8000`.
+По умолчанию слушает `http://127.0.0.1:8000`. Для разработки интерфейса с hot-reload можно запустить `npm run dev` в `services/admin/frontend/` (проксирует `/api` на `http://127.0.0.1:8007`).
 
 В составе всей системы: `docker compose up -d` в корне репозитория.
 
@@ -35,6 +41,7 @@ Backend читает:
 | `ADMIN_HOST` | `127.0.0.1` | Адрес, на котором слушает сервис. В образе `0.0.0.0` |
 | `ADMIN_PORT` | `8000` | Порт, на котором слушает сервис |
 | `ADMIN_LOG_LEVEL` | `INFO` | Уровень логов |
+| `ADMIN_STATIC_DIR` | не задана | Директория собранного React-приложения (`index.html` и `assets/`). В образе `/app/static` |
 | `ADMIN_AUTH_URL` | `http://auth:8000` | Базовый URL внутреннего API сервиса авторизации `auth` |
 | `ADMIN_AUTH_TIMEOUT` | `10` | Таймаут HTTP-запросов к `auth`, секунды |
 | `ADMIN_SESSION_KEY` | обязательная | Ключ подписи cookie сессии администратора (HMAC-SHA-256), не короче 32 байт |
@@ -54,12 +61,20 @@ Backend читает:
 
 ## Тесты и проверка стиля
 
-Команды выполняются из директории `services/admin/backend/`:
+Backend (из директории `services/admin/backend/`):
 
 ```
 uv run pytest
 uv run ruff check
 uv run ruff format
+```
+
+Frontend (из директории `services/admin/frontend/`):
+
+```
+npm test
+npm run typecheck
+npm run build
 ```
 
 ## Устройство
@@ -72,8 +87,11 @@ Backend синхронный: эндпоинты объявлены как `def`
 - `backend/src/admin/auth_client.py` — интерфейс `AuthClient`, собственные модели контракта (`AdminIdentity`, `Application`, `Client`, `ReissuedSecret`) и синхронный `HttpAuthClient` к `/admin/*` сервиса `auth`.
 - `backend/src/admin/sessions.py` — интерфейс `SessionManager` и `HmacSessionManager` (подписанные HMAC-SHA-256 HttpOnly cookie и отзыв при выходе).
 - `backend/src/admin/rate_limit.py` — интерфейс `LoginRateLimiter` и потокобезопасный `InMemoryLoginRateLimiter` со скользящим окном.
+- `backend/src/admin/frontend.py` — раздача собранного React-приложения и SPA-фоллбэк без перекрытия `/api/*` и `/metrics`.
 - `backend/src/admin/api/routes.py`, `schemas.py`, `errors.py` — эндпоинты `/api/*`, валидация запросов и единые обработчики ошибок без утечки паролей и секретов.
 - `backend/src/admin/main.py`, `backend/src/admin/__main__.py` — сборка приложения FastAPI и точка входа `python -m admin`.
+- `frontend/src/api.ts` — клиент `/api/*` backend с обработкой кодов ошибок и `credentials: "same-origin"`.
+- `frontend/src/App.tsx`, `frontend/src/components/LoginPage.tsx`, `frontend/src/components/ApplicationsPage.tsx` — SPA-оболочка, экран входа и экран рассмотрения заявок.
 
 ## Контракты
 

@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from admin.api.errors import register_error_handlers
 from admin.api.routes import router as api_router
 from admin.auth_client import AuthClient, HttpAuthClient
+from admin.frontend import register_frontend
 from admin.metrics import MetricsMiddleware, metrics
 from admin.rate_limit import InMemoryLoginRateLimiter, LoginRateLimiter
 from admin.sessions import HmacSessionManager, SessionManager
@@ -46,5 +47,6 @@ def create_app(
     app.add_middleware(MetricsMiddleware)
     app.include_router(api_router)
     app.add_api_route("/metrics", metrics, include_in_schema=False)
+    register_frontend(app, resolved_settings.static_dir)
     register_error_handlers(app)
     return app

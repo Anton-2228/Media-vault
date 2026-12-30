@@ -69,7 +69,7 @@
 - [ ] 5.3 admin: backend и веб-интерфейс
   - [x] 5.3а admin: каркас backend
   - [x] 5.3б admin: вход, сессия, ограничение попыток входа, запросы к auth
-  - [ ] 5.3в admin: React-приложение, вход и заявки
+  - [x] 5.3в admin: React-приложение, вход и заявки
   - [ ] 5.3г admin: сервисы-пользователи в интерфейсе
 - [ ] 6.1 subscriptions: подписки и формирование уведомлений
   - [ ] 6.1а subscriptions: каркас сервиса
@@ -1283,6 +1283,8 @@ services/<имя>/
 - Браузер общается только с backend.
 
 **Готово, когда:** вход и рассмотрение заявки выполняются через интерфейс в системе, поднятой compose.
+
+Сделано так (5.3в): в backend добавлена раздача собранного React-приложения как статики (`src/admin/frontend.py`, настройка `ADMIN_STATIC_DIR` в `settings.py`, подключение в `main.py`, тесты `tests/test_frontend.py`): `/` и маршруты SPA отдают `index.html` с `Cache-Control: no-cache`, `/assets/*` отдаются с `immutable`, а `/api/*`, `/metrics` и попытки обхода пути защищены от перекрытия и возвращают `404`. В `services/admin/frontend/` создан каркас React 19 + TypeScript + Vite (`package.json`, `package-lock.json`, `tsconfig.json`, `vite.config.ts`, `index.html`, `src/api.ts`, `src/App.tsx`, `src/components/LoginPage.tsx`, `src/components/ApplicationsPage.tsx`, `src/styles.css`, тесты Vitest в `tests/App.test.tsx`). Браузер общается только с `/api/*` своего backend (`credentials: "same-origin"`). Реализованы вход с обработкой `401/429/503`, выход, список заявок с названием, описанием, датой подачи и фильтрацией по статусу, одобрение и отклонение с причиной. `services/admin/Dockerfile` переведен на многоэтапную сборку (`node:24-slim` → `python:3.14-slim` с `ADMIN_STATIC_DIR=/app/static`); обновлены `.dockerignore`, `.gitignore`, `.env.example` и `services/admin/README.md`.
 
 ##### 5.3г. admin: сервисы-пользователи в интерфейсе
 
