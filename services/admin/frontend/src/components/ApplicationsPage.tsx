@@ -7,6 +7,7 @@ import {
   type ApplicationStateFilter,
   formatApiError,
 } from "../api";
+import { formatDate } from "../format";
 
 interface ApplicationsPageProps {
   api: AdminApi;
@@ -28,13 +29,6 @@ const STATE_LABELS: Record<string, string> = {
   issued: "Выдана",
 };
 
-function formatDate(iso: string): string {
-  const parsed = new Date(iso);
-  return Number.isNaN(parsed.getTime())
-    ? iso
-    : parsed.toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" });
-}
-
 // Экран списка заявок на регистрацию сервисов-пользователей с одобрением и отклонением.
 export function ApplicationsPage({ api, onUnauthorized }: ApplicationsPageProps) {
   const [filter, setFilter] = useState<ApplicationStateFilter>("pending");
@@ -47,9 +41,9 @@ export function ApplicationsPage({ api, onUnauthorized }: ApplicationsPageProps)
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadApplications = useCallback(
-    async (stateFilter: ApplicationStateFilter) => {
+    async (stateFilter: ApplicationStateFilter, keepError = false) => {
       setLoading(true);
-      setError(null);
+      if (!keepError) setError(null);
       try {
         setApplications(await api.listApplications(stateFilter));
       } catch (err) {
@@ -84,7 +78,7 @@ export function ApplicationsPage({ api, onUnauthorized }: ApplicationsPageProps)
       }
       setError(formatApiError(err));
       if (err instanceof ApiError && err.code === "invalid_state") {
-        await loadApplications(filter);
+        await loadApplications(filter, true);
       }
     } finally {
       setBusyId(null);
@@ -116,7 +110,7 @@ export function ApplicationsPage({ api, onUnauthorized }: ApplicationsPageProps)
       setError(formatApiError(err));
       if (err instanceof ApiError && err.code === "invalid_state") {
         setRejectingId(null);
-        await loadApplications(filter);
+        await loadApplications(filter, true);
       }
     } finally {
       setBusyId(null);

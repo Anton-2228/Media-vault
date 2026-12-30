@@ -2,7 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 
 import { type AdminApi, type AdminSession, adminApi } from "./api";
 import { ApplicationsPage } from "./components/ApplicationsPage";
+import { ClientsPage } from "./components/ClientsPage";
 import { LoginPage } from "./components/LoginPage";
+
+type Section = "applications" | "clients";
+
+function sectionFromPath(pathname: string): Section {
+  return pathname === "/clients" || pathname.startsWith("/clients/") ? "clients" : "applications";
+}
 
 interface AppProps {
   api?: AdminApi;
@@ -11,6 +18,21 @@ interface AppProps {
 export function App({ api = adminApi }: AppProps) {
   const [session, setSession] = useState<AdminSession | null>(null);
   const [checking, setChecking] = useState(true);
+  const [section, setSection] = useState<Section>(() => sectionFromPath(window.location.pathname));
+
+  useEffect(() => {
+    const onPopState = () => setSection(sectionFromPath(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const navigate = useCallback((next: Section) => {
+    const targetPath = next === "clients" ? "/clients" : "/applications";
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, "", targetPath);
+    }
+    setSection(next);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -57,8 +79,23 @@ export function App({ api = adminApi }: AppProps) {
         <div className="topbar-inner">
           <div className="topbar-brand">
             <strong>Media Vault</strong>
-            <nav aria-label="Разделы администрирования">
-              <span className="nav-active">Заявки</span>
+            <nav className="nav-list" aria-label="Разделы администрирования">
+              <button
+                type="button"
+                className={`nav-btn ${section === "applications" ? "is-active" : ""}`}
+                aria-current={section === "applications" ? "page" : undefined}
+                onClick={() => navigate("applications")}
+              >
+                Заявки
+              </button>
+              <button
+                type="button"
+                className={`nav-btn ${section === "clients" ? "is-active" : ""}`}
+                aria-current={section === "clients" ? "page" : undefined}
+                onClick={() => navigate("clients")}
+              >
+                Сервисы-пользователи
+              </button>
             </nav>
           </div>
           <div className="topbar-user">
@@ -70,8 +107,17 @@ export function App({ api = adminApi }: AppProps) {
         </div>
       </header>
       <main className="content">
-        <h1>Заявки на регистрацию</h1>
-        <ApplicationsPage api={api} onUnauthorized={handleUnauthorized} />
+        {section === "applications" ? (
+          <>
+            <h1>Заявки на регистрацию</h1>
+            <ApplicationsPage api={api} onUnauthorized={handleUnauthorized} />
+          </>
+        ) : (
+          <>
+            <h1>Сервисы-пользователи</h1>
+            <ClientsPage api={api} onUnauthorized={handleUnauthorized} />
+          </>
+        )}
       </main>
     </div>
   );

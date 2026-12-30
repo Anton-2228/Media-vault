@@ -1,6 +1,7 @@
 // Клиент API backend сервиса администрирования. Все запросы идут только на /api/*.
 
 export type ApplicationStateFilter = "" | "pending" | "approved" | "rejected" | "issued";
+export type ClientStateFilter = "" | "active" | "blocked" | "revoked";
 
 export interface AdminSession {
   admin_id: string;
@@ -16,6 +17,23 @@ export interface Application {
   rejection_reason: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface Client {
+  client_id: string;
+  name: string;
+  description: string;
+  state: string;
+  revocation_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReissuedSecret {
+  client_id: string;
+  name: string;
+  state: string;
+  secret: string;
 }
 
 export class ApiError extends Error {
@@ -37,6 +55,11 @@ export interface AdminApi {
   listApplications(state?: ApplicationStateFilter): Promise<Application[]>;
   approveApplication(applicationId: string): Promise<Application>;
   rejectApplication(applicationId: string, reason: string): Promise<Application>;
+  listClients(state?: ClientStateFilter): Promise<Client[]>;
+  blockClient(clientId: string): Promise<Client>;
+  unblockClient(clientId: string): Promise<Client>;
+  revokeClient(clientId: string, reason: string): Promise<Client>;
+  reissueClientSecret(clientId: string): Promise<ReissuedSecret>;
 }
 
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -87,6 +110,28 @@ export const adminApi: AdminApi = {
     requestJson<Application>(`/api/applications/${encodeURIComponent(applicationId)}/reject`, {
       method: "POST",
       body: JSON.stringify({ reason }),
+    }),
+  listClients: async (state = "") => {
+    const query = state ? `?state=${encodeURIComponent(state)}` : "";
+    const result = await requestJson<{ clients: Client[] }>(`/api/clients${query}`);
+    return result.clients;
+  },
+  blockClient: (clientId) =>
+    requestJson<Client>(`/api/clients/${encodeURIComponent(clientId)}/block`, {
+      method: "POST",
+    }),
+  unblockClient: (clientId) =>
+    requestJson<Client>(`/api/clients/${encodeURIComponent(clientId)}/unblock`, {
+      method: "POST",
+    }),
+  revokeClient: (clientId, reason) =>
+    requestJson<Client>(`/api/clients/${encodeURIComponent(clientId)}/revoke`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  reissueClientSecret: (clientId) =>
+    requestJson<ReissuedSecret>(`/api/clients/${encodeURIComponent(clientId)}/reissue-secret`, {
+      method: "POST",
     }),
 };
 
