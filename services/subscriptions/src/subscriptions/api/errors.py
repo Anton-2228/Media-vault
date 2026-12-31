@@ -4,6 +4,8 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from subscriptions.database.errors import DatabaseUnavailableError, SubscriptionNotFoundError
+
 logger = logging.getLogger(__name__)
 
 
@@ -23,6 +25,20 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ServiceError)
     def service_error(request: Request, error: ServiceError) -> JSONResponse:
         return JSONResponse({"code": error.code} | error.details, error.status_code)
+
+    @app.exception_handler(SubscriptionNotFoundError)
+    def subscription_not_found(request: Request, error: SubscriptionNotFoundError) -> JSONResponse:
+        return JSONResponse({"code": "not_found"}, status.HTTP_404_NOT_FOUND)
+
+    # Недоступность PostgreSQL — отдельный статус и код, не пересекающиеся с ошибками запроса.
+    @app.exception_handler(DatabaseUnavailableError)
+    def database_unavailable(request: Request, error: DatabaseUnavailableError) -> JSONResponse:
+        extra: dict[str, object] = {}
+        client_id = request.headers.get("x-client-id")
+        if client_id is not None:
+            extra["client_id"] = client_id
+        logger.error("PostgreSQL is unavailable", exc_info=error, extra=extra)
+        return JSONResponse({"code": "database_unavailable"}, status.HTTP_503_SERVICE_UNAVAILABLE)
 
     @app.exception_handler(RequestValidationError)
     def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:

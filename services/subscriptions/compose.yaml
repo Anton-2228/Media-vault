@@ -1,5 +1,6 @@
-# Настройки сервиса подписок при запуске через Docker Compose.
+# Настройки сервиса подписок и миграций при запуске через Docker Compose.
 x-subscriptions-environment: &subscriptions-environment
+  SUBSCRIPTIONS_DATABASE_URL: postgresql+psycopg://subscriptions:${SUBSCRIPTIONS_DB_PASSWORD:-subscriptions}@subscriptions-db:5432/subscriptions
   SUBSCRIPTIONS_LOG_LEVEL: ${SUBSCRIPTIONS_LOG_LEVEL:-INFO}
 
 services:
@@ -8,4 +9,35 @@ services:
     environment: *subscriptions-environment
     ports:
       - "127.0.0.1:${SUBSCRIPTIONS_PUBLISHED_PORT:-8005}:8000"
+    depends_on:
+      subscriptions-migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
+
+  subscriptions-migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment: *subscriptions-environment
+    depends_on:
+      subscriptions-db:
+        condition: service_healthy
+
+  subscriptions-db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: subscriptions
+      POSTGRES_PASSWORD: ${SUBSCRIPTIONS_DB_PASSWORD:-subscriptions}
+      POSTGRES_DB: subscriptions
+    volumes:
+      - subscriptions-db-data:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:${SUBSCRIPTIONS_DB_PUBLISHED_PORT:-5443}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U subscriptions -d subscriptions"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  subscriptions-db-data:

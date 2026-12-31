@@ -73,7 +73,7 @@
   - [x] 5.3г admin: сервисы-пользователи в интерфейсе
 - [ ] 6.1 subscriptions: подписки и формирование уведомлений
   - [x] 6.1а subscriptions: каркас сервиса
-  - [ ] 6.1б subscriptions: база и таблица подписок
+  - [x] 6.1б subscriptions: база и таблица подписок
   - [ ] 6.1в subscriptions: подписки сервиса-пользователя и подбор подписок по событию
   - [ ] 6.1г subscriptions: консьюмер событий, уведомления в кафку, поручение об отзыве
 - [ ] 6.2 notifier: доставка уведомлений
@@ -1325,6 +1325,8 @@ services/<имя>/
 
 **Готово, когда:** миграции применяются к пустой базе; при остановленной базе сервис отвечает отказом, который нельзя спутать с ошибкой запроса.
 
+Сделано так (6.1б): добавлен собственный PostgreSQL `subscriptions-db` (`postgres:18-alpine`, порт `127.0.0.1:${SUBSCRIPTIONS_DB_PUBLISHED_PORT:-5443}:5432`) и контейнер миграций `subscriptions-migrate` в `services/subscriptions/compose.yaml`, `alembic.ini` и миграция `alembic/versions/0001_subscriptions.py` с таблицей `subscriptions` (`id` UUID, `subscriber_id`, `change_type`, `filter_client_id`, `filter_client_name`, `filter_source`, `filter_extension`, `created_at`, `updated_at`), проверочными ограничениями (нельзя задать одновременно `filter_client_id` и `filter_client_name`, запрещены пустые строки в `filter_client_name` и `filter_source`) и индексами по `subscriber_id`, `change_type`, `filter_client_id`, `filter_client_name`. Реализован модуль `src/subscriptions/database/` (`SubscriptionsDatabase`, `PostgresSubscriptionsDatabase`, `ChangeType`, `SubscriptionFilters`, `SubscriptionDTO`, `SubscriptionModel`, `SubscriptionMapper`, `DatabaseUnavailableError`, `SubscriptionNotFoundError`). Недоступность PostgreSQL обрабатывается отдельным ответом `503 {"code": "database_unavailable"}` с записью `ERROR` в json-лог. Обновлены `Dockerfile`, `settings.py`, `main.py`, `__main__.py`, `.env.example` сервиса и корня, `README.md`; тесты в `tests/test_database.py` и `tests/test_service.py` проверяют миграции (`compare_metadata` и цикл `upgrade`/`downgrade`/`upgrade`), создание и чтение подписок, изоляцию подписчиков, инварианты DTO и БД и ответ `503 database_unavailable` при остановленном PostgreSQL.
+
 ##### 6.1в. subscriptions: подписки сервиса-пользователя и подбор подписок по событию
 
 **Оценка:** около 450 строк кода.
@@ -1389,6 +1391,8 @@ services/<имя>/
 - Таблица уведомлений: id, получатель, тип, содержимое, состояние, время получения, время следующей попытки, интервал. DTO, ORM-модель, маппер.
 
 **Готово, когда:** миграции применяются к пустой базе; при остановленной базе сервис отвечает отказом, который нельзя спутать с ошибкой запроса.
+
+Сделано так (6.1б): добавлен собственный PostgreSQL `subscriptions-db` (`postgres:18-alpine`, порт `127.0.0.1:${SUBSCRIPTIONS_DB_PUBLISHED_PORT:-5443}:5432`) и контейнер миграций `subscriptions-migrate` в `services/subscriptions/compose.yaml`, `alembic.ini` и миграция `alembic/versions/0001_subscriptions.py` с таблицей `subscriptions` (`id` UUID, `subscriber_id`, `change_type`, `filter_client_id`, `filter_client_name`, `filter_source`, `filter_extension`, `created_at`, `updated_at`), проверочными ограничениями (нельзя задать одновременно `filter_client_id` и `filter_client_name`, запрещены пустые строки в `filter_client_name` и `filter_source`) и индексами по `subscriber_id`, `change_type`, `filter_client_id`, `filter_client_name`. Реализован модуль `src/subscriptions/database/` (`SubscriptionsDatabase`, `PostgresSubscriptionsDatabase`, `ChangeType`, `SubscriptionFilters`, `SubscriptionDTO`, `SubscriptionModel`, `SubscriptionMapper`, `DatabaseUnavailableError`, `SubscriptionNotFoundError`). Недоступность PostgreSQL обрабатывается отдельным ответом `503 {"code": "database_unavailable"}` с записью `ERROR` в json-лог. Обновлены `Dockerfile`, `settings.py`, `main.py`, `__main__.py`, `.env.example` сервиса и корня, `README.md`; тесты в `tests/test_database.py` и `tests/test_service.py` проверяют миграции (`compare_metadata` и цикл `upgrade`/`downgrade`/`upgrade`), создание и чтение подписок, изоляцию подписчиков, инварианты DTO и БД и ответ `503 database_unavailable` при остановленном PostgreSQL.
 
 ##### 6.2в. notifier: консьюмер уведомлений, взятие в отправку, политика ретраев
 

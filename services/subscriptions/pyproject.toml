@@ -6,9 +6,12 @@ description = "Media Vault: сервис подписок"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "alembic>=1.20.1",
     "fastapi>=0.168.0",
     "prometheus-client>=0.26.0",
+    "psycopg[binary]>=3.3.10",
     "pydantic-settings>=2.16.4",
+    "sqlalchemy>=2.1.10",
     "uvicorn>=0.56.0",
 ]
 
@@ -25,9 +28,14 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
+[tool.ruff.lint.isort]
+# Каталог миграций тоже называется alembic, а импортируется установленный пакет.
+known-third-party = ["alembic"]
+
 [dependency-groups]
 dev = [
     "httpx2>=2.18.1",
     "pytest>=9.2.0",
     "ruff>=0.17.7",
+    "testcontainers>=4.15.0",
 ]
