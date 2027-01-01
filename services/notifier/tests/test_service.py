@@ -8,7 +8,13 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from conftest import POSTGRES_IMAGE, alembic_config, migrate
+from conftest import (
+    POSTGRES_IMAGE,
+    RecordingSignalPublisher,
+    alembic_config,
+    make_settings,
+    migrate,
+)
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -45,8 +51,9 @@ def test_migrations_upgrade_downgrade_and_upgrade_on_empty_database():
 
 def test_stopped_database_gives_database_unavailable(caplog: pytest.LogCaptureFixture):
     postgres = PostgresContainer(POSTGRES_IMAGE, driver="psycopg").start()
-    database = PostgresNotifierDatabase(postgres.get_connection_url(), connect_timeout=2)
-    app = create_app(database)
+    url = postgres.get_connection_url()
+    database = PostgresNotifierDatabase(url, connect_timeout=2)
+    app = create_app(database, RecordingSignalPublisher(), make_settings(url))
     subscriber_id = uuid.uuid4()
 
     @app.post("/test-db-write")
@@ -93,7 +100,11 @@ def test_stopped_database_gives_database_unavailable(caplog: pytest.LogCaptureFi
 
 
 def test_notification_not_found_returns_404(database_url: str):
-    app: FastAPI = create_app(PostgresNotifierDatabase(database_url))
+    app: FastAPI = create_app(
+        PostgresNotifierDatabase(database_url),
+        RecordingSignalPublisher(),
+        make_settings(database_url),
+    )
 
     @app.get("/test-not-found")
     async def missing() -> None:
@@ -129,7 +140,11 @@ def test_unmatched_route_uses_unmatched_label(client: TestClient):
 
 
 def test_service_error_returns_code_and_details(database_url: str):
-    app: FastAPI = create_app(PostgresNotifierDatabase(database_url))
+    app: FastAPI = create_app(
+        PostgresNotifierDatabase(database_url),
+        RecordingSignalPublisher(),
+        make_settings(database_url),
+    )
 
     @app.get("/test-error")
     async def fail() -> None:
@@ -144,7 +159,11 @@ def test_service_error_returns_code_and_details(database_url: str):
 def test_validation_error_does_not_leak_input_values(
     database_url: str, caplog: pytest.LogCaptureFixture
 ):
-    app: FastAPI = create_app(PostgresNotifierDatabase(database_url))
+    app: FastAPI = create_app(
+        PostgresNotifierDatabase(database_url),
+        RecordingSignalPublisher(),
+        make_settings(database_url),
+    )
 
     class Body(BaseModel):
         count: int
@@ -194,6 +213,13 @@ def test_settings_read_notifier_env_prefix(monkeypatch: pytest.MonkeyPatch):
         "postgresql+psycopg://notifier:notifier@localhost:5444/notifier",
     )
     monkeypatch.setenv("NOTIFIER_DATABASE_CONNECT_TIMEOUT", "10")
+    monkeypatch.setenv("NOTIFIER_KAFKA_BOOTSTRAP_SERVERS", "broker1:9092,broker2:9092")
+    monkeypatch.setenv("NOTIFIER_KAFKA_MAX_MESSAGE_BYTES", "33554432")
+    monkeypatch.setenv("NOTIFIER_NOTIFICATIONS_TOPIC", "custom-notifications")
+    monkeypatch.setenv("NOTIFIER_CONSUMER_GROUP", "custom-notifier")
+    monkeypatch.setenv("NOTIFIER_REDIS_URL", "redis://localhost:6379/5")
+    monkeypatch.setenv("NOTIFIER_REDIS_TIMEOUT", "3.5")
+    monkeypatch.setenv("NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS", "90")
     monkeypatch.setenv("NOTIFIER_HOST", "0.0.0.0")
     monkeypatch.setenv("NOTIFIER_PORT", "8080")
     monkeypatch.setenv("NOTIFIER_LOG_LEVEL", "DEBUG")
@@ -202,6 +228,13 @@ def test_settings_read_notifier_env_prefix(monkeypatch: pytest.MonkeyPatch):
 
     assert settings.database_url == "postgresql+psycopg://notifier:notifier@localhost:5444/notifier"
     assert settings.database_connect_timeout == 10
+    assert settings.kafka_bootstrap_servers == "broker1:9092,broker2:9092"
+    assert settings.kafka_max_message_bytes == 33554432
+    assert settings.notifications_topic == "custom-notifications"
+    assert settings.consumer_group == "custom-notifier"
+    assert settings.redis_url == "redis://localhost:6379/5"
+    assert settings.redis_timeout == 3.5
+    assert settings.retry_initial_interval_seconds == 90
     assert settings.host == "0.0.0.0"
     assert settings.port == 8080
     assert settings.log_level == "DEBUG"

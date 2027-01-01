@@ -79,7 +79,7 @@
 - [ ] 6.2 notifier: доставка уведомлений
   - [x] 6.2а notifier: каркас сервиса
   - [x] 6.2б notifier: база и таблица уведомлений
-  - [ ] 6.2в notifier: консьюмер уведомлений, взятие в отправку, политика ретраев
+  - [x] 6.2в notifier: консьюмер уведомлений, взятие в отправку, политика ретраев
   - [ ] 6.2г notifier: web socket соединения и сигналы Redis между экземплярами
   - [ ] 6.2д notifier: приложение Celery, метрики, поручения auth
 - [ ] 7.1 gateway
@@ -1420,6 +1420,8 @@ services/<имя>/
 - Без подтверждения уведомление берется повторно через минуту, две, четыре.
 - Пока уведомление никто не берет, интервал не растет.
 - Подтверждение уже доставленного или отмененного уведомления ничего не меняет.
+
+Сделано так (6.2в): добавлены зависимости `confluent-kafka` и `redis` и настройки Kafka/Redis/ретраев (`NOTIFIER_KAFKA_BOOTSTRAP_SERVERS`, `NOTIFIER_KAFKA_MAX_MESSAGE_BYTES`, `NOTIFIER_NOTIFICATIONS_TOPIC`, `NOTIFIER_CONSUMER_GROUP`, `NOTIFIER_REDIS_URL`, `NOTIFIER_REDIS_TIMEOUT`, `NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS`) в `settings.py`, `compose.yaml`, `.env.example` сервиса и корня. В `src/notifier/database/` добавлены атомарные операции: идемпотентная вставка `insert_notification_if_absent` (`ON CONFLICT (id) DO NOTHING`), однозапросное взятие в отправку `claim_due_notifications` (`FOR UPDATE SKIP LOCKED` с переносом `next_attempt_at` на текущий интервал и удвоением `retry_interval_seconds`), условное подтверждение `acknowledge_notification` (только `pending` своего получателя) и однозапросный сброс расписания `reset_retry_schedule` без изменения `received_at`. Реализованы `RetryPolicy`, собственная модель входящего уведомления `IncomingNotification` и `NotificationDeliveryService` (`src/notifier/delivery.py`), синхронный отправитель сигналов Redis pub/sub `SignalPublisher` / `RedisSignalPublisher` с каналами `notifier:notifications-ready` и `notifier:close-connections` (`src/notifier/signals.py`), и фоновый консьюмер Kafka `NotificationConsumer` (`src/notifier/consumer.py`), который одинаково обрабатывает уведомления об изменениях, служебные и будущие типы, игнорирует незнакомые поля, подтверждает оффсет вручную после вставки в PostgreSQL и затем рассылает сигнал в Redis (при недоступном Redis оффсет уже подтвержден, пишется `WARNING`, а при недоступном PostgreSQL оффсет не подтверждается и сообщение перечитывается через `seek`). Обновлены `main.py`, `__main__.py`, `services/notifier/README.md`; тесты в `tests/test_delivery.py` и `tests/test_kafka_redis.py` (против настоящих PostgreSQL, Apache Kafka и Redis) проверяют дедупликацию по `id`, сохранение и коммит при недоступном Redis, конкурентное взятие двумя потоками (проходит ровно один), экспоненциальные ретраи 1/2/4 минуты, неизменность интервала без взятия, сброс расписания и неизменность конечных состояний при повторном подтверждении. Проверены `pytest` (38 тестов), `ruff check`, `ruff format --check` и запуск сервиса тремя способами.
 
 ##### 6.2г. notifier: web socket соединения и сигналы Redis между экземплярами
 

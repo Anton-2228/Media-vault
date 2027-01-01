@@ -1,6 +1,11 @@
 # Настройки сервиса-нотифайера и миграций при запуске через Docker Compose.
 x-notifier-environment: &notifier-environment
   NOTIFIER_DATABASE_URL: postgresql+psycopg://notifier:${NOTIFIER_DB_PASSWORD:-notifier}@notifier-db:5432/notifier
+  NOTIFIER_KAFKA_BOOTSTRAP_SERVERS: ${NOTIFIER_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+  # Тот же предел, что у брокера (KAFKA_MESSAGE_MAX_BYTES).
+  NOTIFIER_KAFKA_MAX_MESSAGE_BYTES: ${NOTIFIER_KAFKA_MAX_MESSAGE_BYTES:-16777216}
+  NOTIFIER_REDIS_URL: ${NOTIFIER_REDIS_URL:-redis://redis:6379/2}
+  NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS: ${NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS:-60}
   NOTIFIER_LOG_LEVEL: ${NOTIFIER_LOG_LEVEL:-INFO}
 
 services:

@@ -1,5 +1,7 @@
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
+from uuid import UUID
 
 import pytest
 from alembic import command
@@ -11,8 +13,37 @@ from testcontainers.community.postgres import PostgresContainer
 from notifier.database.models import NotificationModel
 from notifier.database.postgres import PostgresNotifierDatabase
 from notifier.main import create_app
+from notifier.settings import Settings
+from notifier.signals import SignalPublisher, SignalPublishError
 
 POSTGRES_IMAGE = "postgres:18-alpine"
+
+
+class RecordingSignalPublisher(SignalPublisher):
+    """Заглушка отправителя сигналов Redis pub/sub для модульных тестов."""
+
+    def __init__(self) -> None:
+        self.ready_signals: list[UUID] = []
+        self.close_signals: list[UUID] = []
+        self.down = False
+        self.closed = False
+
+    def publish_notifications_ready(self, subscriber_id: UUID) -> None:
+        if self.down:
+            raise SignalPublishError("redis down")
+        self.ready_signals.append(subscriber_id)
+
+    def publish_close_connections(self, subscriber_id: UUID) -> None:
+        if self.down:
+            raise SignalPublishError("redis down")
+        self.close_signals.append(subscriber_id)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def make_settings(database_url: str, **overrides: Any) -> Settings:
+    return Settings(database_url=database_url, **overrides)
 
 
 def alembic_config(database_url: str) -> Config:
@@ -61,5 +92,10 @@ def clean_database(
 
 @pytest.fixture(scope="session")
 def client(database_url: str) -> Iterator[TestClient]:
-    with TestClient(create_app(PostgresNotifierDatabase(database_url))) as test_client:
+    app = create_app(
+        PostgresNotifierDatabase(database_url),
+        RecordingSignalPublisher(),
+        make_settings(database_url),
+    )
+    with TestClient(app) as test_client:
         yield test_client
