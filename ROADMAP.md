@@ -74,7 +74,7 @@
 - [ ] 6.1 subscriptions: подписки и формирование уведомлений
   - [x] 6.1а subscriptions: каркас сервиса
   - [x] 6.1б subscriptions: база и таблица подписок
-  - [ ] 6.1в subscriptions: подписки сервиса-пользователя и подбор подписок по событию
+  - [x] 6.1в subscriptions: подписки сервиса-пользователя и подбор подписок по событию
   - [ ] 6.1г subscriptions: консьюмер событий, уведомления в кафку, поручение об отзыве
 - [ ] 6.2 notifier: доставка уведомлений
   - [ ] 6.2а notifier: каркас сервиса
@@ -1346,6 +1346,8 @@ services/<имя>/
 - Подписка по названию срабатывает на нового сервиса-пользователя с тем же названием, подписка по идентификатору — нет.
 - Фильтр по источнику учитывает подисточники и не срабатывает на источник с общим началом имени.
 - Одно и то же событие дает одни и те же id уведомлений.
+
+Сделано так (6.1в): добавлены проверка и нормализация фильтров (`src/subscriptions/naming.py`: проверка элементов источника и приведение к Unicode NFC по правилам загрузки, префиксы источника по границам элементов, проверка и NFC расширения, проверка `client_name`), методы `update_subscription`, `delete_subscription` и `find_matching_subscriptions` в `SubscriptionsDatabase` / `PostgresSubscriptionsDatabase` (поиск по префиксам источника `IN (...)`, регистронезависимое сравнение `extension` через `func.lower`, раздельное сопоставление по `filter_client_id` и `filter_client_name`), сервисный слой (`src/subscriptions/service.py`: `Client`, `SubscriptionsService`), подборщик событий (`src/subscriptions/matching.py`: `ChangeEvent`, `FileChangeNotification`, `EventMatcher`, детерминированный `change_notification_id` — UUID v5 из `operation_id`, `file_id`, `subscription_id` в отдельном пространстве) и HTTP API (`src/subscriptions/api/routes.py`, `schemas.py`: `POST/GET/PUT/DELETE /subscriptions`, чтение заголовков `X-Client-Id` и percent-кодированного `X-Client-Name`, изоляция чужих подписок с `404 not_found`). Обновлен `services/subscriptions/README.md`, добавлены тесты в `tests/test_database.py`, `tests/test_subscriptions_api.py` и `tests/test_matching.py`. Проверены `pytest`, `ruff check` и запуск сервиса тремя способами.
 
 ##### 6.1г. subscriptions: консьюмер событий, уведомления в кафку, поручение об отзыве
 

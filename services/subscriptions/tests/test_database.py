@@ -177,3 +177,47 @@ def test_mapper_converts_between_orm_model_and_dto():
     assert dto.filters == filters
     assert dto.created_at == now
     assert dto.updated_at == now
+
+
+def test_update_and_delete_subscription_enforce_ownership(
+    database: PostgresSubscriptionsDatabase,
+):
+    owner_id = uuid.uuid4()
+    stranger_id = uuid.uuid4()
+    subscription_id = uuid.uuid4()
+
+    created = database.create_subscription(
+        subscription_id=subscription_id,
+        subscriber_id=owner_id,
+        change_type=ChangeType.ADDED,
+        filters=SubscriptionFilters(source="telegram"),
+    )
+
+    with pytest.raises(SubscriptionNotFoundError):
+        database.update_subscription(
+            subscription_id=subscription_id,
+            subscriber_id=stranger_id,
+            change_type=ChangeType.DELETED,
+            filters=SubscriptionFilters(),
+        )
+
+    with pytest.raises(SubscriptionNotFoundError):
+        database.delete_subscription(subscription_id, subscriber_id=stranger_id)
+
+    updated = database.update_subscription(
+        subscription_id=subscription_id,
+        subscriber_id=owner_id,
+        change_type=ChangeType.REPLACED,
+        filters=SubscriptionFilters(client_name="collector", extension="png"),
+    )
+    assert updated.id == created.id
+    assert updated.change_type == ChangeType.REPLACED
+    assert updated.filters == SubscriptionFilters(client_name="collector", extension="png")
+    assert updated.created_at == created.created_at
+    assert updated.updated_at >= created.updated_at
+
+    database.delete_subscription(subscription_id, subscriber_id=owner_id)
+    with pytest.raises(SubscriptionNotFoundError):
+        database.get_subscription(subscription_id, subscriber_id=owner_id)
+    with pytest.raises(SubscriptionNotFoundError):
+        database.delete_subscription(subscription_id, subscriber_id=owner_id)
