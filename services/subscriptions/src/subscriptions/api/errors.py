@@ -5,6 +5,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from subscriptions.database.errors import DatabaseUnavailableError, SubscriptionNotFoundError
+from subscriptions.kafka import KafkaSendError
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,10 @@ def register_error_handlers(app: FastAPI) -> None:
             extra["client_id"] = client_id
         logger.error("PostgreSQL is unavailable", exc_info=error, extra=extra)
         return JSONResponse({"code": "database_unavailable"}, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    @app.exception_handler(KafkaSendError)
+    def kafka_unavailable(request: Request, error: KafkaSendError) -> JSONResponse:
+        return JSONResponse({"code": "kafka_unavailable"}, status.HTTP_503_SERVICE_UNAVAILABLE)
 
     @app.exception_handler(RequestValidationError)
     def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:

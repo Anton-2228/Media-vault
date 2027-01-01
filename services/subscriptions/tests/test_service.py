@@ -6,7 +6,7 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from conftest import POSTGRES_IMAGE, alembic_config, migrate
+from conftest import POSTGRES_IMAGE, RecordingProducer, alembic_config, make_settings, migrate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -44,7 +44,7 @@ def test_migrations_upgrade_downgrade_and_upgrade_on_empty_database():
 def test_stopped_database_gives_database_unavailable(caplog: pytest.LogCaptureFixture):
     postgres = PostgresContainer(POSTGRES_IMAGE, driver="psycopg").start()
     database = PostgresSubscriptionsDatabase(postgres.get_connection_url(), connect_timeout=2)
-    app = create_app(database)
+    app = create_app(database, RecordingProducer(), make_settings(postgres.get_connection_url()))
     subscriber_id = uuid.uuid4()
 
     @app.post("/test-db-write")
@@ -90,7 +90,11 @@ def test_stopped_database_gives_database_unavailable(caplog: pytest.LogCaptureFi
 
 
 def test_subscription_not_found_returns_404(database_url: str):
-    app: FastAPI = create_app(PostgresSubscriptionsDatabase(database_url))
+    app: FastAPI = create_app(
+        PostgresSubscriptionsDatabase(database_url),
+        RecordingProducer(),
+        make_settings(database_url),
+    )
 
     @app.get("/test-not-found")
     def missing() -> None:
@@ -125,7 +129,11 @@ def test_unmatched_route_uses_unmatched_label(client: TestClient):
 
 
 def test_service_error_returns_code_and_details(database_url: str):
-    app: FastAPI = create_app(PostgresSubscriptionsDatabase(database_url))
+    app: FastAPI = create_app(
+        PostgresSubscriptionsDatabase(database_url),
+        RecordingProducer(),
+        make_settings(database_url),
+    )
 
     @app.get("/test-error")
     def fail() -> None:
@@ -140,7 +148,11 @@ def test_service_error_returns_code_and_details(database_url: str):
 def test_validation_error_does_not_leak_input_values(
     database_url: str, caplog: pytest.LogCaptureFixture
 ):
-    app: FastAPI = create_app(PostgresSubscriptionsDatabase(database_url))
+    app: FastAPI = create_app(
+        PostgresSubscriptionsDatabase(database_url),
+        RecordingProducer(),
+        make_settings(database_url),
+    )
 
     class Body(BaseModel):
         count: int
@@ -189,6 +201,11 @@ def test_settings_read_subscriptions_env_prefix(monkeypatch: pytest.MonkeyPatch)
         "postgresql+psycopg://subscriptions:subscriptions@localhost:5443/subscriptions",
     )
     monkeypatch.setenv("SUBSCRIPTIONS_DATABASE_CONNECT_TIMEOUT", "10")
+    monkeypatch.setenv("SUBSCRIPTIONS_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:19092")
+    monkeypatch.setenv("SUBSCRIPTIONS_KAFKA_MAX_MESSAGE_BYTES", "8388608")
+    monkeypatch.setenv("SUBSCRIPTIONS_EVENTS_TOPIC", "custom-events")
+    monkeypatch.setenv("SUBSCRIPTIONS_NOTIFICATIONS_TOPIC", "custom-notifications")
+    monkeypatch.setenv("SUBSCRIPTIONS_CONSUMER_GROUP", "custom-group")
     monkeypatch.setenv("SUBSCRIPTIONS_HOST", "0.0.0.0")
     monkeypatch.setenv("SUBSCRIPTIONS_PORT", "8080")
     monkeypatch.setenv("SUBSCRIPTIONS_LOG_LEVEL", "DEBUG")
@@ -200,6 +217,11 @@ def test_settings_read_subscriptions_env_prefix(monkeypatch: pytest.MonkeyPatch)
         == "postgresql+psycopg://subscriptions:subscriptions@localhost:5443/subscriptions"
     )
     assert settings.database_connect_timeout == 10
+    assert settings.kafka_bootstrap_servers == "127.0.0.1:19092"
+    assert settings.kafka_max_message_bytes == 8388608
+    assert settings.events_topic == "custom-events"
+    assert settings.notifications_topic == "custom-notifications"
+    assert settings.consumer_group == "custom-group"
     assert settings.host == "0.0.0.0"
     assert settings.port == 8080
     assert settings.log_level == "DEBUG"

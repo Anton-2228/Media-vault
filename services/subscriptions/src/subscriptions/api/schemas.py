@@ -7,6 +7,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from subscriptions import naming
 from subscriptions.database.dto import ChangeType, SubscriptionDTO, SubscriptionFilters
+from subscriptions.service import AuthOrderAction
 
 
 class ClientHeaders(BaseModel):
@@ -87,3 +88,12 @@ class SubscriptionsListResponse(BaseModel):
     """Список подписок сервиса-пользователя."""
 
     subscriptions: list[SubscriptionResponse]
+
+
+class AuthOrderRequest(BaseModel):
+    """Исходящее поручение сервиса авторизации; незнакомые поля игнорируются."""
+
+    order_id: UUID
+    action: AuthOrderAction
+    client_id: UUID
+    client_name: str = Field(min_length=1)

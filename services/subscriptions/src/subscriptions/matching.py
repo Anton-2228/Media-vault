@@ -11,17 +11,32 @@ from subscriptions.database.dto import ChangeType
 from subscriptions.database.interface import SubscriptionsDatabase
 
 CHANGE_NOTIFICATION_NAMESPACE = uuid5(NAMESPACE_URL, "media-vault:subscriptions:file-change")
+REVOCATION_NOTIFICATION_NAMESPACE = uuid5(NAMESPACE_URL, "media-vault:subscriptions:client-revoked")
+NOTIFICATION_FORMAT_VERSION = 1
 
 
 class NotificationType(StrEnum):
     """Виды уведомлений сервиса подписок."""
 
     FILE_CHANGE = "file_change"
+    CLIENT_REVOKED = "client_revoked"
+
+
+class MatchKind(StrEnum):
+    """По какому фильтру подписка ссылалась на отозванный сервис-пользователь."""
+
+    CLIENT_ID = "client_id"
+    CLIENT_NAME = "client_name"
 
 
 def change_notification_id(*, operation_id: UUID, file_id: UUID, subscription_id: UUID) -> UUID:
     """Детерминированный id уведомления из id операции, id файла и id подписки."""
     return uuid5(CHANGE_NOTIFICATION_NAMESPACE, f"{operation_id}:{file_id}:{subscription_id}")
+
+
+def revocation_notification_id(*, revoked_client_id: UUID, subscriber_id: UUID) -> UUID:
+    """Детерминированный id служебного уведомления об отзыве из id отозванного и id подписчика."""
+    return uuid5(REVOCATION_NOTIFICATION_NAMESPACE, f"{revoked_client_id}:{subscriber_id}")
 
 
 class ChangeEvent(BaseModel):
@@ -62,12 +77,29 @@ class ChangeEvent(BaseModel):
         return unicodedata.normalize("NFC", self.metadata["system"]["extension"])
 
 
-class FileChangeNotification(BaseModel):
-    """Уведомление об изменении файла для одного подписчика по сработавшей подписке."""
+class _NotificationBase(BaseModel):
+    """Общая оболочка уведомления для публикации в топик сервиса-нотифайера."""
 
     notification_id: UUID
-    type: Literal[NotificationType.FILE_CHANGE] = NotificationType.FILE_CHANGE
     subscriber_id: UUID
+    type: NotificationType
+
+    def to_kafka_message(self) -> dict[str, Any]:
+        """Сообщение для топика уведомлений сервиса-нотифайера."""
+        payload = self.model_dump(mode="json", exclude={"notification_id", "subscriber_id", "type"})
+        return {
+            "format_version": NOTIFICATION_FORMAT_VERSION,
+            "notification_id": str(self.notification_id),
+            "subscriber_id": str(self.subscriber_id),
+            "type": self.type.value,
+            "payload": payload,
+        }
+
+
+class FileChangeNotification(_NotificationBase):
+    """Уведомление об изменении файла для одного подписчика по сработавшей подписке."""
+
+    type: Literal[NotificationType.FILE_CHANGE] = NotificationType.FILE_CHANGE
     subscription_id: UUID
     change_type: ChangeType
     operation_id: UUID
@@ -75,6 +107,22 @@ class FileChangeNotification(BaseModel):
     client_id: UUID
     client_name: str
     metadata: dict[str, Any]
+
+
+class AffectedSubscription(BaseModel):
+    """Подписка подписчика, ссылавшаяся на отозванный сервис-пользователь."""
+
+    subscription_id: UUID
+    matched_by: MatchKind
+
+
+class ClientRevokedNotification(_NotificationBase):
+    """Служебное уведомление подписчику об отзыве регистрации сервиса-пользователя."""
+
+    type: Literal[NotificationType.CLIENT_REVOKED] = NotificationType.CLIENT_REVOKED
+    revoked_client_id: UUID
+    revoked_client_name: str
+    subscriptions: list[AffectedSubscription]
 
 
 class EventMatcher:

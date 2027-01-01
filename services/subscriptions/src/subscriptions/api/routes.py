@@ -4,18 +4,24 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, Request, Response, status
 
 from subscriptions.api.schemas import (
+    AuthOrderRequest,
     ClientHeaders,
     SubscriptionRequest,
     SubscriptionResponse,
     SubscriptionsListResponse,
 )
-from subscriptions.service import Client, SubscriptionsService
+from subscriptions.service import Client, RevocationService, SubscriptionsService
 
 router = APIRouter(prefix="/subscriptions")
+internal_router = APIRouter(prefix="/internal")
 
 
 def _get_service(request: Request) -> SubscriptionsService:
     return request.app.state.service
+
+
+def _get_revocation(request: Request) -> RevocationService:
+    return request.app.state.revocation
 
 
 def _get_client(headers: Annotated[ClientHeaders, Header()]) -> Client:
@@ -23,6 +29,7 @@ def _get_client(headers: Annotated[ClientHeaders, Header()]) -> Client:
 
 
 ServiceDep = Annotated[SubscriptionsService, Depends(_get_service)]
+RevocationDep = Annotated[RevocationService, Depends(_get_revocation)]
 ClientDep = Annotated[Client, Depends(_get_client)]
 
 
@@ -62,4 +69,15 @@ def update_subscription(
 @router.delete("/{subscription_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_subscription(subscription_id: UUID, client: ClientDep, service: ServiceDep) -> Response:
     service.delete(client, subscription_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@internal_router.post("/auth-orders", status_code=status.HTTP_204_NO_CONTENT)
+def handle_auth_order(body: AuthOrderRequest, revocation: RevocationDep) -> Response:
+    revocation.handle_order(
+        order_id=body.order_id,
+        action=body.action,
+        client_id=body.client_id,
+        client_name=body.client_name,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

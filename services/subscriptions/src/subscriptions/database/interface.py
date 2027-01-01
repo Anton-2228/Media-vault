@@ -56,3 +56,13 @@ class SubscriptionsDatabase(ABC):
         extension: str,
     ) -> list[SubscriptionDTO]:
         """Подобрать все подписки, фильтры которых срабатывают на указанное событие."""
+
+    @abstractmethod
+    def delete_subscriber_subscriptions(self, subscriber_id: UUID) -> int:
+        """Удалить все подписки указанного сервиса-пользователя и вернуть их количество."""
+
+    @abstractmethod
+    def find_subscriptions_referencing_client(
+        self, *, client_id: UUID, client_name: str
+    ) -> list[SubscriptionDTO]:
+        """Найти подписки других сервисов-пользователей с фильтром на указанного по id или имени."""

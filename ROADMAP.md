@@ -71,11 +71,11 @@
   - [x] 5.3б admin: вход, сессия, ограничение попыток входа, запросы к auth
   - [x] 5.3в admin: React-приложение, вход и заявки
   - [x] 5.3г admin: сервисы-пользователи в интерфейсе
-- [ ] 6.1 subscriptions: подписки и формирование уведомлений
+- [x] 6.1 subscriptions: подписки и формирование уведомлений
   - [x] 6.1а subscriptions: каркас сервиса
   - [x] 6.1б subscriptions: база и таблица подписок
   - [x] 6.1в subscriptions: подписки сервиса-пользователя и подбор подписок по событию
-  - [ ] 6.1г subscriptions: консьюмер событий, уведомления в кафку, поручение об отзыве
+  - [x] 6.1г subscriptions: консьюмер событий, уведомления в кафку, поручение об отзыве
 - [ ] 6.2 notifier: доставка уведомлений
   - [ ] 6.2а notifier: каркас сервиса
   - [ ] 6.2б notifier: база и таблица уведомлений
@@ -1368,6 +1368,8 @@ services/<имя>/
 - Кафка не приняла уведомление: оффсет события не подтвержден.
 - Повтор поручения об отзыве не создает новых уведомлений и ничего не ломает.
 - Подписки подписчиков на отозванного остались на месте.
+
+Сделано так (6.1г): добавлена зависимость `confluent-kafka` и настройки Kafka (`SUBSCRIPTIONS_KAFKA_BOOTSTRAP_SERVERS`, `SUBSCRIPTIONS_KAFKA_MAX_MESSAGE_BYTES`, `SUBSCRIPTIONS_EVENTS_TOPIC`, `SUBSCRIPTIONS_NOTIFICATIONS_TOPIC`, `SUBSCRIPTIONS_CONSUMER_GROUP`) в `settings.py`, `compose.yaml`, `.env.example` сервиса и корня. Реализован идемпотентный продьюсер уведомлений (`src/subscriptions/kafka.py`: `Producer`, `KafkaProducer`, `KafkaSendError` по образцу `access`), фоновый консьюмер событий об изменениях (`src/subscriptions/events.py`: `EventConsumer` с ручным подтверждением оффсета после записи всех уведомлений, возвратом к сообщению при недоступности PostgreSQL или Kafka, игнорированием незнакомых полей и типов событий), общая сериализация уведомлений `file_change` и `client_revoked` в топик `notifications` с ключом `subscriber_id` и детерминированным `revocation_notification_id` (`src/subscriptions/matching.py`), методы БД `delete_subscriber_subscriptions` и `find_subscriptions_referencing_client` (`src/subscriptions/database/`), `RevocationService` (`src/subscriptions/service.py`) и внутренний эндпоинт `POST /internal/auth-orders` (`src/subscriptions/api/routes.py`, `schemas.py`, `errors.py`) по контракту `auth`. Обновлены `main.py`, `__main__.py`, `services/subscriptions/README.md` (зафиксированы топик `notifications` и формат уведомлений для шага 6.2), добавлены модульные тесты (`tests/test_database.py`, `tests/test_events_and_revocation.py`) и интеграционные тесты против настоящего брокера Apache Kafka (`tests/test_kafka.py`). Проверены `pytest`, `ruff check` и запуск сервиса тремя способами.
 
 #### Шаг 6.2. notifier: доставка уведомлений
 

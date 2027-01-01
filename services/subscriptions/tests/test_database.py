@@ -221,3 +221,78 @@ def test_update_and_delete_subscription_enforce_ownership(
         database.get_subscription(subscription_id, subscriber_id=owner_id)
     with pytest.raises(SubscriptionNotFoundError):
         database.delete_subscription(subscription_id, subscriber_id=owner_id)
+
+
+def test_delete_subscriber_subscriptions_and_find_referencing_client(
+    clean_database: PostgresSubscriptionsDatabase,
+):
+    revoked_id = uuid.uuid4()
+    revoked_name = "old-collector"
+    watcher_a = uuid.uuid4()
+    watcher_b = uuid.uuid4()
+
+    # Собственные подписки отозванного (включая подписку на самого себя).
+    clean_database.create_subscription(
+        subscription_id=uuid.uuid4(),
+        subscriber_id=revoked_id,
+        change_type=ChangeType.ADDED,
+        filters=SubscriptionFilters(client_id=revoked_id),
+    )
+    clean_database.create_subscription(
+        subscription_id=uuid.uuid4(),
+        subscriber_id=revoked_id,
+        change_type=ChangeType.DELETED,
+        filters=SubscriptionFilters(source="telegram"),
+    )
+
+    # Подписки других сервисов-пользователей: по id, по имени, без фильтра клиента и на чужого.
+    by_id = clean_database.create_subscription(
+        subscription_id=uuid.uuid4(),
+        subscriber_id=watcher_a,
+        change_type=ChangeType.ADDED,
+        filters=SubscriptionFilters(client_id=revoked_id),
+    )
+    by_name = clean_database.create_subscription(
+        subscription_id=uuid.uuid4(),
+        subscriber_id=watcher_a,
+        change_type=ChangeType.REPLACED,
+        filters=SubscriptionFilters(client_name=revoked_name),
+    )
+    by_name_b = clean_database.create_subscription(
+        subscription_id=uuid.uuid4(),
+        subscriber_id=watcher_b,
+        change_type=ChangeType.DELETED,
+        filters=SubscriptionFilters(client_name=revoked_name),
+    )
+    wildcard = clean_database.create_subscription(
+        subscription_id=uuid.uuid4(),
+        subscriber_id=watcher_b,
+        change_type=ChangeType.ADDED,
+        filters=SubscriptionFilters(source="telegram"),
+    )
+    unrelated = clean_database.create_subscription(
+        subscription_id=uuid.uuid4(),
+        subscriber_id=watcher_b,
+        change_type=ChangeType.ADDED,
+        filters=SubscriptionFilters(client_name="someone-else"),
+    )
+
+    # Поиск подписок других клиентов исключает собственные подписки отозванного и лишние фильтры.
+    referencing = clean_database.find_subscriptions_referencing_client(
+        client_id=revoked_id, client_name=revoked_name
+    )
+    assert {item.id for item in referencing} == {by_id.id, by_name.id, by_name_b.id}
+
+    # Удаление подписок отозванного идемпотентно и не трогает чужие.
+    assert clean_database.delete_subscriber_subscriptions(revoked_id) == 2
+    assert clean_database.delete_subscriber_subscriptions(revoked_id) == 0
+    assert clean_database.list_subscriptions(revoked_id) == []
+    assert {item.id for item in clean_database.list_subscriptions(watcher_a)} == {
+        by_id.id,
+        by_name.id,
+    }
+    assert {item.id for item in clean_database.list_subscriptions(watcher_b)} == {
+        by_name_b.id,
+        wildcard.id,
+        unrelated.id,
+    }

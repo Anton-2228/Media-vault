@@ -1,6 +1,9 @@
 # Настройки сервиса подписок и миграций при запуске через Docker Compose.
 x-subscriptions-environment: &subscriptions-environment
   SUBSCRIPTIONS_DATABASE_URL: postgresql+psycopg://subscriptions:${SUBSCRIPTIONS_DB_PASSWORD:-subscriptions}@subscriptions-db:5432/subscriptions
+  SUBSCRIPTIONS_KAFKA_BOOTSTRAP_SERVERS: ${SUBSCRIPTIONS_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+  # Тот же предел, что у брокера (KAFKA_MESSAGE_MAX_BYTES).
+  SUBSCRIPTIONS_KAFKA_MAX_MESSAGE_BYTES: ${SUBSCRIPTIONS_KAFKA_MAX_MESSAGE_BYTES:-16777216}
   SUBSCRIPTIONS_LOG_LEVEL: ${SUBSCRIPTIONS_LOG_LEVEL:-INFO}
 
 services:

@@ -152,3 +152,24 @@ class PostgresSubscriptionsDatabase(SubscriptionsDatabase):
         )
         with self._transaction() as session:
             return [SubscriptionMapper.to_dto(row) for row in session.scalars(stmt).all()]
+
+    def delete_subscriber_subscriptions(self, subscriber_id: UUID) -> int:
+        m = SubscriptionModel
+        stmt = delete(m).where(m.subscriber_id == subscriber_id).returning(m.id)
+        with self._transaction() as session:
+            return len(session.scalars(stmt).all())
+
+    def find_subscriptions_referencing_client(
+        self, *, client_id: UUID, client_name: str
+    ) -> list[SubscriptionDTO]:
+        m = SubscriptionModel
+        stmt = (
+            select(m)
+            .where(
+                m.subscriber_id != client_id,
+                or_(m.filter_client_id == client_id, m.filter_client_name == client_name),
+            )
+            .order_by(m.subscriber_id.asc(), m.created_at.asc(), m.id.asc())
+        )
+        with self._transaction() as session:
+            return [SubscriptionMapper.to_dto(row) for row in session.scalars(stmt).all()]
