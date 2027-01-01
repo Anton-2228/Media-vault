@@ -78,7 +78,7 @@
   - [x] 6.1г subscriptions: консьюмер событий, уведомления в кафку, поручение об отзыве
 - [ ] 6.2 notifier: доставка уведомлений
   - [x] 6.2а notifier: каркас сервиса
-  - [ ] 6.2б notifier: база и таблица уведомлений
+  - [x] 6.2б notifier: база и таблица уведомлений
   - [ ] 6.2в notifier: консьюмер уведомлений, взятие в отправку, политика ретраев
   - [ ] 6.2г notifier: web socket соединения и сигналы Redis между экземплярами
   - [ ] 6.2д notifier: приложение Celery, метрики, поручения auth
@@ -1397,6 +1397,8 @@ services/<имя>/
 - Таблица уведомлений: id, получатель, тип, содержимое, состояние, время получения, время следующей попытки, интервал. DTO, ORM-модель, маппер.
 
 **Готово, когда:** миграции применяются к пустой базе; при остановленной базе сервис отвечает отказом, который нельзя спутать с ошибкой запроса.
+
+Сделано так (6.2б): добавлен собственный PostgreSQL `notifier-db` (`postgres:18-alpine`, порт `127.0.0.1:${NOTIFIER_DB_PUBLISHED_PORT:-5444}:5432`) и контейнер миграций `notifier-migrate` в `services/notifier/compose.yaml`, `alembic.ini` и миграция `alembic/versions/0001_notifications.py` с таблицей `notifications` (`id` UUID, `subscriber_id`, `type`, `payload` JSONB, `state`, `received_at`, `next_attempt_at`, `retry_interval_seconds`, `updated_at`), проверочными ограничениями (`type <> ''`, `jsonb_typeof(payload) = 'object'`, допустимые состояния `pending`/`delivered`/`undelivered`/`cancelled`, `retry_interval_seconds > 0`) и индексами для взятия в отправку, периодической рассылки сигналов, недельного срока и метрик по состояниям. Реализован синхронный модуль `src/notifier/database/` (`NotifierDatabase`, `PostgresNotifierDatabase`, `NotificationState`, `NotificationDTO`, `NotificationModel`, `NotificationMapper`, `DatabaseUnavailableError`, `NotificationNotFoundError`), который вызывается напрямую из задач Celery и консьюмера Kafka и через `asyncio.to_thread` из асинхронных обработчиков FastAPI/WebSocket. Недоступность PostgreSQL обрабатывается отдельным ответом `503 {"code": "database_unavailable"}` с записью `ERROR` в json-лог. Обновлены `Dockerfile`, `pyproject.toml`, `settings.py`, `api/errors.py`, `main.py`, `__main__.py`, `.env.example` сервиса и корня, `README.md`; тесты в `tests/test_database.py` и `tests/test_service.py` проверяют миграции (`compare_metadata` и цикл `upgrade`/`downgrade`/`upgrade`), создание и чтение уведомлений, уникальность `id`, синхронный и `asyncio.to_thread` вызовы, инварианты DTO и БД и ответ `503 database_unavailable` при остановленном PostgreSQL. Проверены `pytest`, `ruff check`, `ruff format --check` и запуск сервиса тремя способами.
 
 ##### 6.2в. notifier: консьюмер уведомлений, взятие в отправку, политика ретраев
 
