@@ -1,0 +1,11 @@
+# Настройки сервиса-нотифайера при запуске через Docker Compose.
+x-notifier-environment: &notifier-environment
+  NOTIFIER_LOG_LEVEL: ${NOTIFIER_LOG_LEVEL:-INFO}
+
+services:
+  notifier:
+    build: .
+    environment: *notifier-environment
+    ports:
+      - "127.0.0.1:${NOTIFIER_PUBLISHED_PORT:-8006}:8000"
+    restart: unless-stopped
