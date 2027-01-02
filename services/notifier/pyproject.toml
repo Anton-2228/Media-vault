@@ -15,6 +15,7 @@ dependencies = [
     "redis>=8.2.1",
     "sqlalchemy>=2.1.10",
     "uvicorn>=0.56.0",
+    "websockets>=17.4",
 ]
 
 [build-system]

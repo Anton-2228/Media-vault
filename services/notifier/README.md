@@ -2,7 +2,7 @@
 
 Сервис-нотифайер: получает уведомления от сервиса подписок через Kafka, хранит их вместе с расписанием ретраев в собственном экземпляре PostgreSQL, доставляет сервисам-пользователям по WebSocket с подтверждением получения, координирует экземпляры через Redis pub/sub и обрабатывает поручения сервиса авторизации о блокировке и отзыве регистрации. Что он должен делать, определяет спецификация: раздел «МИКРОСЕРВИСЫ», пункт 8, и раздел «ДОСТАВКА УВЕДОМЛЕНИЙ».
 
-Сейчас реализовано (подшаги 6.2а–6.2в дорожной карты): асинхронный каркас сервиса (настройки `NOTIFIER_*`, json-логи в stdout, метрики Prometheus на `/metrics`, единая обработка ошибок API без утечки присланных значений, `Dockerfile`, `compose.yaml`), собственный экземпляр PostgreSQL (`notifier-db`), миграции Alembic (`notifier-migrate`), таблица уведомлений `notifications` с расписанием ретраев и ограничениями инвариантов, синхронный модуль базы данных (`NotifierDatabase` / `PostgresNotifierDatabase`, DTO, ORM-модель, маппер) с отдельным ответом на недоступность PostgreSQL, атомарные операции взятия уведомлений в отправку, подтверждения доставки и сброса расписания ретраев, экспоненциальная политика ретраев (`RetryPolicy`: 1 мин, 2 мин, 4 мин, ...), отправитель сигналов Redis pub/sub (`SignalPublisher` / `RedisSignalPublisher`) и фоновый консьюмер уведомлений из Kafka (`NotificationConsumer`) с идемпотентной вставкой и ручным подтверждением оффсета. WebSocket-соединения с подпиской на сигналы Redis, приложение Celery, метрики уведомлений и прием поручений сервиса авторизации добавляются в подшагах 6.2г и 6.2д.
+Сейчас реализовано (подшаги 6.2а–6.2г дорожной карты): асинхронный каркас сервиса (настройки `NOTIFIER_*`, json-логи в stdout, метрики Prometheus на `/metrics`, единая обработка ошибок API без утечки присланных значений, `Dockerfile`, `compose.yaml`), собственный экземпляр PostgreSQL (`notifier-db`), миграции Alembic (`notifier-migrate`), таблица уведомлений `notifications` с расписанием ретраев и ограничениями инвариантов, синхронный модуль базы данных (`NotifierDatabase` / `PostgresNotifierDatabase`, DTO, ORM-модель, маппер) с отдельным ответом на недоступность PostgreSQL, атомарные операции взятия уведомлений в отправку, подтверждения доставки и сброса расписания ретраев, экспоненциальная политика ретраев (`RetryPolicy`: 1 мин, 2 мин, 4 мин, ...), отправитель и асинхронный подписчик сигналов Redis pub/sub (`SignalPublisher` / `RedisSignalPublisher`, `SignalSubscriber` / `RedisSignalSubscriber`), фоновый консьюмер уведомлений из Kafka (`NotificationConsumer`) с идемпотентной вставкой и ручным подтверждением оффсета, реестр WebSocket-соединений экземпляра (`ConnectionHub`) и WebSocket-эндпоинт `/ws/notifications` с проверкой заголовков gateway, закрытием по протуханию токена, лимитом 10 соединений на сервис-пользователя на экземпляр, пределом входящего сообщения 4 КБ, сбросом расписания при подключении и закрытием всех соединений при потере подписки на Redis. Приложение Celery, недельный срок доставки, метрики уведомлений/соединений и прием поручений сервиса авторизации добавляются в подшаге 6.2д.
 
 ## Запуск
 
@@ -14,7 +14,7 @@
 docker compose up -d
 ```
 
-Сервис слушает `http://127.0.0.1:8006`, база — `127.0.0.1:5444`. Если порты заняты, их меняют переменные: `NOTIFIER_PUBLISHED_PORT=18006 NOTIFIER_DB_PUBLISHED_PORT=15444 docker compose up -d`. Кафки и Redis в этом файле нет: сервис стартует без них, `/metrics` отвечает, а консьюмер пишет в лог ошибки соединения librdkafka и ждет брокера.
+Сервис слушает `http://127.0.0.1:8006`, база — `127.0.0.1:5444`. Если порты заняты, их меняют переменные: `NOTIFIER_PUBLISHED_PORT=18006 NOTIFIER_DB_PUBLISHED_PORT=15444 docker compose up -d`. Кафки и Redis в этом файле нет: сервис стартует без них, `/metrics` отвечает, консьюмер пишет в лог ошибки соединения librdkafka и ждет брокера, а подписчик Redis ждет появления Redis (до установки подписки новые WebSocket-соединения отклоняются с `503`).
 
 Как python-приложение (при запущенных PostgreSQL, Kafka и Redis):
 
@@ -44,13 +44,17 @@ NOTIFIER_DATABASE_URL=postgresql+psycopg://notifier:notifier@127.0.0.1:5444/noti
 | `NOTIFIER_NOTIFICATIONS_TOPIC` | `notifications` | Топик уведомлений от сервиса подписок (`SUBSCRIPTIONS_NOTIFICATIONS_TOPIC`) |
 | `NOTIFIER_CONSUMER_GROUP` | `notifier` | Группа консьюмеров уведомлений: экземпляры сервиса делят партиции между собой |
 | `NOTIFIER_REDIS_URL` | `redis://redis:6379/2` | Адрес Redis для сигналов pub/sub (и Celery в 6.2д; база 2) |
-| `NOTIFIER_REDIS_TIMEOUT` | `2.0` | Таймаут подключения и публикации сигнала в Redis, секунды |
+| `NOTIFIER_REDIS_TIMEOUT` | `2.0` | Таймаут подключения, публикации сигнала и ожидания `PONG` в Redis, секунды |
+| `NOTIFIER_REDIS_HEALTH_CHECK_INTERVAL` | `5.0` | Интервал активной проверки подписки Redis pub/sub командой `PING`, секунды |
+| `NOTIFIER_REDIS_RECONNECT_DELAY` | `1.0` | Пауза перед повторной попыткой подписки на Redis после обрыва, секунды |
 | `NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS` | `60` | Начальный интервал ретрая (первый повтор после неудачной попытки), секунды |
+| `NOTIFIER_MAX_CONNECTIONS_PER_CLIENT` | `10` | Максимум одновременных WebSocket-соединений одного сервиса-пользователя на экземпляр |
+| `NOTIFIER_WS_MAX_MESSAGE_BYTES` | `4096` | Предел размера входящего WebSocket-сообщения от сервиса-пользователя (4 КБ) |
 | `NOTIFIER_HOST` | `127.0.0.1` | Адрес, на котором слушает сервис. В образе `0.0.0.0` |
 | `NOTIFIER_PORT` | `8000` | Порт, на котором слушает сервис |
 | `NOTIFIER_LOG_LEVEL` | `INFO` | Уровень логов |
 
-Подставляются в `compose.yaml`: `NOTIFIER_DB_PASSWORD` (`notifier`), `NOTIFIER_PUBLISHED_PORT` (`8006`), `NOTIFIER_DB_PUBLISHED_PORT` (`5444`), `NOTIFIER_KAFKA_BOOTSTRAP_SERVERS` (`kafka:9092`), `NOTIFIER_KAFKA_MAX_MESSAGE_BYTES` (`16777216`), `NOTIFIER_REDIS_URL` (`redis://redis:6379/2`), `NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS` (`60`), `NOTIFIER_LOG_LEVEL` (`INFO`).
+Подставляются в `compose.yaml`: `NOTIFIER_DB_PASSWORD` (`notifier`), `NOTIFIER_PUBLISHED_PORT` (`8006`), `NOTIFIER_DB_PUBLISHED_PORT` (`5444`), `NOTIFIER_KAFKA_BOOTSTRAP_SERVERS` (`kafka:9092`), `NOTIFIER_KAFKA_MAX_MESSAGE_BYTES` (`16777216`), `NOTIFIER_REDIS_URL` (`redis://redis:6379/2`), `NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS` (`60`), `NOTIFIER_MAX_CONNECTIONS_PER_CLIENT` (`10`), `NOTIFIER_WS_MAX_MESSAGE_BYTES` (`4096`), `NOTIFIER_LOG_LEVEL` (`INFO`).
 
 ## Тесты и проверка стиля
 
@@ -71,11 +75,13 @@ uv run ruff format
 - `src/notifier/metrics.py` — middleware подсчета HTTP-запросов по шаблону маршрута и коду ответа, эндпоинт `/metrics`.
 - `src/notifier/database/` — модуль базы данных: интерфейс `NotifierDatabase`, реализация `PostgresNotifierDatabase` (включая идемпотентную вставку `insert_notification_if_absent`, однозапросное взятие в отправку `claim_due_notifications` с `FOR UPDATE SKIP LOCKED`, условное подтверждение `acknowledge_notification` и однозапросный сброс расписания `reset_retry_schedule`), DTO (`NotificationState`, `NotificationDTO`), ORM-модель `NotificationModel`, маппер `NotificationMapper`, исключения (`DatabaseUnavailableError`, `NotificationNotFoundError`).
 - `src/notifier/delivery.py` — экспоненциальная политика ретраев `RetryPolicy`, собственная модель входящего уведомления `IncomingNotification` и сервис доставки `NotificationDeliveryService`.
-- `src/notifier/signals.py` — интерфейс `SignalPublisher`, исключение `SignalPublishError`, синхронный `RedisSignalPublisher` и имена каналов Redis pub/sub.
+- `src/notifier/signals.py` — интерфейсы `SignalPublisher`, `SignalHandler`, `SignalSubscriber`, синхронный отправитель `RedisSignalPublisher`, асинхронный подписчик `RedisSignalSubscriber` (без скрытых автоповторов, с подтверждением подписки на оба канала и проверкой `PING`/`PONG`) и имена каналов Redis pub/sub.
+- `src/notifier/connections.py` — реестр WebSocket-соединений экземпляра (`ClientConnection`, `ConnectionHub`): лимит соединений на клиента, round-robin отправка взятых уведомлений в одно из соединений, пропуск сигналов для неподключенных клиентов, закрытие соединений клиента по сигналу и закрытие всех соединений при потере подписки на Redis.
 - `src/notifier/consumer.py` — фоновый консьюмер `NotificationConsumer`: читает уведомления из `NOTIFIER_NOTIFICATIONS_TOPIC`, идемпотентно сохраняет их в PostgreSQL, подтверждает оффсет вручную после вставки и публикует сигнал в Redis pub/sub.
 - `alembic/` — миграции схемы базы данных сервиса (`0001_notifications.py`: таблица `notifications`, проверочные ограничения на `type`, `payload`, `state`, `retry_interval_seconds` и индексы для взятия в отправку, рассылки сигналов, истечения недельного срока и метрик по состояниям).
+- `src/notifier/api/websocket.py` — WebSocket-эндпоинт `/ws/notifications`: чтение заголовков gateway (`X-Client-Id`, `X-Client-Token-Expires-At`), таймер закрытия по протуханию токена, сброс расписания и немедленная отправка при подключении, прием подтверждений в пределах 4 КБ.
 - `src/notifier/api/errors.py` — `ServiceError` и единые асинхронные обработчики ошибок API без повторения присланных значений, включая `503 database_unavailable` при недоступности PostgreSQL.
-- `src/notifier/main.py`, `src/notifier/__main__.py` — сборка приложения FastAPI с жизненным циклом консьюмера Kafka, пула БД и клиента Redis, точка входа `python -m notifier`.
+- `src/notifier/main.py`, `src/notifier/__main__.py` — сборка приложения FastAPI с жизненным циклом подписчика Redis, консьюмера Kafka, реестра соединений, пула БД и отправителя Redis, точка входа `python -m notifier` с `ws_max_size`.
 
 ## Контракты
 
@@ -96,8 +102,75 @@ uv run ruff format
 
 | Канал | Назначение |
 |---|---|
-| `notifier:notifications-ready` | У сервиса-пользователя есть уведомления к отправке |
-| `notifier:close-connections` | Закрыть все WebSocket-соединения сервиса-пользователя |
+| `notifier:notifications-ready` | У сервиса-пользователя есть уведомления к отправке. Экземпляры без его открытых соединений сигнал пропускают |
+| `notifier:close-connections` | Закрыть все WebSocket-соединения сервиса-пользователя на каждом экземпляре (`code=4003`) |
+
+Каждый экземпляр подписывается на оба канала при старте. Если подписка на Redis потеряна (обрыв TCP, `UNSUBSCRIBE` или таймаут `PING`/`PONG`), экземпляр немедленно закрывает все открытые WebSocket-соединения (`code=1013`, `signal_channel_unavailable`) и отклоняет новые (`503 signal_channel_unavailable`) до восстановления подписки на оба канала.
+
+### WebSocket доставки уведомлений
+
+Эндпоинт: `GET /ws/notifications` (WebSocket upgrade, проксируется gateway после проверки bearer-token в `auth`).
+
+Обязательные заголовки от gateway (имена согласованы с `services/auth/README.md`):
+
+| Заголовок | Значение |
+|---|---|
+| `X-Client-Id` | Идентификатор сервиса-пользователя, UUID |
+| `X-Client-Token-Expires-At` | Время протухания bearer-token, ISO 8601 с часовым поясом (например, `2026-12-28T23:00:00Z`) |
+
+Отклонение рукопожатия до `accept()` (HTTP-ответ с телом `{"code": ...}` при поддержке расширения `websocket.http.response`, иначе закрытие WebSocket):
+
+- `422 {"code": "invalid_headers"}` (`1008`) — отсутствует или невалиден `X-Client-Id` / `X-Client-Token-Expires-At` (в том числе дата без часового пояса).
+- `401 {"code": "token_expired"}` (`4001`) — токен уже протух к моменту рукопожатия.
+- `503 {"code": "signal_channel_unavailable"}` (`1013`) — подписка экземпляра на Redis pub/sub неактивна.
+- `429 {"code": "too_many_connections"}` (`4008`) — превышен лимит `NOTIFIER_MAX_CONNECTIONS_PER_CLIENT` (по умолчанию `10`) соединений этого сервиса-пользователя на данном экземпляре.
+
+Коды закрытия открытого соединения:
+
+- `4001` (`token_expired`) — наступило время `X-Client-Token-Expires-At`; сервис-пользователь получает новый токен и переподключается.
+- `4003` (`client_closed`) — пришел сигнал `notifier:close-connections` (блокировка или отзыв регистрации).
+- `1009` (`message_too_big`) — входящее сообщение сервиса-пользователя превысило `NOTIFIER_WS_MAX_MESSAGE_BYTES` (по умолчанию 4096 байт UTF-8).
+- `1003` (`unsupported_data`) — получен бинарный кадр вместо текстового json.
+- `1011` (`database_unavailable`) — PostgreSQL недоступен при сбросе расписания на подключении.
+- `1013` (`signal_channel_unavailable`) — потеряна подписка экземпляра на каналы Redis pub/sub.
+- `1001` (`server_shutdown`) — плановая остановка экземпляра.
+
+Поведение при подключении: после `accept()` экземпляр одним запросом сбрасывает расписание ретраев всех ожидающих уведомлений сервиса-пользователя (`next_attempt_at = now`, `retry_interval_seconds = initial`, `received_at` не меняется) и сразу берет их в отправку. При нескольких соединениях одного клиента уведомление уходит ровно в одно из них (round-robin); при нескольких экземплярах с соединениями одного клиента каждое уведомление берется в отправку и отправляется ровно одним экземпляром.
+
+#### Формат уведомления (сервер → сервис-пользователь)
+
+Текстовый json-кадр:
+
+```json
+{
+  "notification_id": "550e8400-e29b-41d4-a716-446655440000",
+  "type": "file_change",
+  "received_at": "2026-12-28T20:00:00Z",
+  "payload": {
+    "subscription_id": "…",
+    "change_type": "added",
+    "operation_id": "…",
+    "file_id": "…",
+    "client_id": "…",
+    "client_name": "Телеграм-сборщик",
+    "metadata": {"system": {…}, "custom": {…}}
+  }
+}
+```
+
+Для служебных уведомлений (`type: "client_revoked"`) и будущих типов оболочка та же; сервис-пользователь должен быть готов к повторной доставке и различать повторы по `notification_id`.
+
+#### Формат подтверждения (сервис-пользователь → сервер)
+
+Текстовый json-кадр не больше `NOTIFIER_WS_MAX_MESSAGE_BYTES` (4 КБ). Незнакомые поля игнорируются; битый json в пределах лимита логируется как `WARNING` (без вывода присланного содержимого) и игнорируется:
+
+```json
+{
+  "notification_id": "550e8400-e29b-41d4-a716-446655440000"
+}
+```
+
+Подтверждение переводит уведомление в `delivered`, только если оно принадлежит этому сервису-пользователю и все еще находится в `pending`.
 
 ### Политика ретраев
 

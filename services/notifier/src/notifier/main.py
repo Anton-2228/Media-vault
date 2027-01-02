@@ -5,12 +5,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from notifier.api.errors import register_error_handlers
+from notifier.api.websocket import router as websocket_router
+from notifier.connections import ConnectionHub
 from notifier.consumer import NotificationConsumer
 from notifier.database.interface import NotifierDatabase
 from notifier.delivery import NotificationDeliveryService, RetryPolicy
 from notifier.metrics import MetricsMiddleware, metrics
 from notifier.settings import Settings
-from notifier.signals import SignalPublisher
+from notifier.signals import RedisSignalSubscriber, SignalPublisher, SignalSubscriber
 
 
 def create_app(
@@ -18,15 +20,31 @@ def create_app(
     signals: SignalPublisher,
     settings: Settings,
     *,
+    subscriber: SignalSubscriber | None = None,
     consume_notifications: bool = False,
+    subscribe_signals: bool = False,
 ) -> FastAPI:
     """Собирает асинхронное приложение FastAPI сервиса-нотифайера.
 
-    `consume_notifications` запускает фоновый консьюмер уведомлений из Kafka вместе с сервисом.
-    Тесты HTTP-слоя и БД обходятся без него и без брокера.
+    `consume_notifications` запускает фоновый консьюмер уведомлений из Kafka, а
+    `subscribe_signals` — подписку на каналы Redis pub/sub (соединения принимаются только
+    при активной подписке). Модульные тесты без брокеров оставляют оба флага выключенными.
     """
     retry_policy = RetryPolicy(initial_interval_seconds=settings.retry_initial_interval_seconds)
     delivery = NotificationDeliveryService(database, retry_policy)
+    active_subscriber = subscriber
+    if active_subscriber is None and subscribe_signals:
+        active_subscriber = RedisSignalSubscriber(
+            settings.redis_url,
+            timeout=settings.redis_timeout,
+            health_check_interval=settings.redis_health_check_interval,
+            reconnect_delay=settings.redis_reconnect_delay,
+        )
+    hub = ConnectionHub(
+        delivery,
+        max_connections_per_client=settings.max_connections_per_client,
+        accepting=active_subscriber is None,
+    )
     consumer = NotificationConsumer(
         delivery,
         signals,
@@ -38,12 +56,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if active_subscriber is not None:
+            active_subscriber.start(hub)
         if consume_notifications:
             consumer.start()
         yield
-        # Консьюмер останавливается первым: его поток использует БД и отправитель сигналов Redis.
+        # Останавливаем источники событий до закрытия соединений, БД и отправителя Redis.
         if consume_notifications:
             await asyncio.to_thread(consumer.stop)
+        if active_subscriber is not None:
+            await active_subscriber.stop()
+        await hub.shutdown()
         await asyncio.to_thread(database.close)
         await asyncio.to_thread(signals.close)
 
@@ -51,7 +74,10 @@ def create_app(
     app.state.database = database
     app.state.delivery = delivery
     app.state.signals = signals
+    app.state.hub = hub
+    app.state.settings = settings
     app.add_middleware(MetricsMiddleware)
     app.add_api_route("/metrics", metrics, include_in_schema=False)
+    app.include_router(websocket_router)
     register_error_handlers(app)
     return app

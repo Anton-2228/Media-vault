@@ -19,10 +19,18 @@ class Settings(BaseSettings):
     consumer_group: str = "notifier"
     # Redis для сигналов pub/sub между экземплярами (и Celery в 6.2д). Своя база 2.
     redis_url: str = "redis://redis:6379/2"
-    # Таймаут операций публикации сигнала в Redis, секунды.
+    # Таймаут операций публикации и проверки подписки в Redis, секунды.
     redis_timeout: float = Field(2.0, gt=0)
+    # Интервал проверки активности подписки Redis pub/sub (PING), секунды.
+    redis_health_check_interval: float = Field(5.0, gt=0)
+    # Пауза перед повторной попыткой подписки на Redis после обрыва, секунды.
+    redis_reconnect_delay: float = Field(1.0, gt=0)
     # Начальный интервал ретрая (первый повтор после неудачной попытки), секунды.
     retry_initial_interval_seconds: int = Field(60, ge=1)
+    # Предел одновременных WebSocket-соединений одного сервиса-пользователя на экземпляр.
+    max_connections_per_client: int = Field(10, ge=1)
+    # Предел размера входящего WebSocket-сообщения от сервиса-пользователя, 4 КБ.
+    ws_max_message_bytes: int = Field(4096, ge=1)
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"

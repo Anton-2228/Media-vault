@@ -80,7 +80,7 @@
   - [x] 6.2а notifier: каркас сервиса
   - [x] 6.2б notifier: база и таблица уведомлений
   - [x] 6.2в notifier: консьюмер уведомлений, взятие в отправку, политика ретраев
-  - [ ] 6.2г notifier: web socket соединения и сигналы Redis между экземплярами
+  - [x] 6.2г notifier: web socket соединения и сигналы Redis между экземплярами
   - [ ] 6.2д notifier: приложение Celery, метрики, поручения auth
 - [ ] 7.1 gateway
   - [ ] 7.1а gateway: запуск в compose, TLS, маршруты
@@ -1443,6 +1443,8 @@ services/<имя>/
 - При двух экземплярах с соединениями одного сервиса-пользователя каждое уведомление отправлено ровно одним.
 - Экземпляр без соединений сервиса-пользователя сигнал пропускает.
 - При потере Redis соединения закрыты, новые не принимаются до его возвращения.
+
+Сделано так (6.2г): добавлена зависимость `websockets` и настройки `NOTIFIER_REDIS_HEALTH_CHECK_INTERVAL`, `NOTIFIER_REDIS_RECONNECT_DELAY`, `NOTIFIER_MAX_CONNECTIONS_PER_CLIENT`, `NOTIFIER_WS_MAX_MESSAGE_BYTES` в `settings.py`, `compose.yaml`, `.env.example` сервиса и корня. В `src/notifier/signals.py` добавлены интерфейсы `SignalHandler`, `SignalSubscriber` и асинхронный подписчик `RedisSignalSubscriber` на каналы `notifier:notifications-ready` и `notifier:close-connections` без скрытых автоповторов, с ожиданием подтверждения подписки на оба канала и активной проверкой `PING`/`PONG` (при потере подписки вызывает `on_unsubscribed` и переподключается в фоне). Реализованы реестр соединений экземпляра (`src/notifier/connections.py`: `ClientConnection`, `ConnectionHub`, `serialize_outbound_notification` — атомарное резервирование слотов до `accept()`, round-robin отправка взятых уведомлений в одно из соединений клиента, пропуск сигналов для неподключенных клиентов, закрытие соединений клиента по сигналу и закрытие всех соединений при потере Redis) и WebSocket-эндпоинт `/ws/notifications` (`src/notifier/api/websocket.py`: чтение заголовков `X-Client-Id` и `X-Client-Token-Expires-At`, отклонение невалидных/просроченных/лишних рукопожатий и при неактивной подписке Redis до `accept()`, таймер закрытия по протуханию токена `4001`, сброс расписания ретраев одним запросом при подключении и немедленная отправка накопившегося, прием подтверждений `AckMessage` с игнорированием незнакомых полей и лимитом 4 КБ с кодом `1009`, дополнительно закрепленным через `ws_max_size` в `uvicorn.run`). Обновлены `main.py`, `__main__.py`, `services/notifier/README.md` (зафиксирован WebSocket-контракт уведомлений и подтверждений); добавлены модульные и интеграционные тесты в `tests/test_websocket.py` (включая два реальных экземпляра `uvicorn`, настоящий PostgreSQL и Redis, проверку обрыва и восстановления связи с Redis и молчаливого blackhole-обрыва). Проверены `pytest` (49 тестов), `ruff check`, `ruff format --check` и запуск сервиса тремя способами.
 
 ##### 6.2д. notifier: приложение Celery, метрики, поручения auth
 

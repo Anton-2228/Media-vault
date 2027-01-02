@@ -99,7 +99,9 @@ class NotificationConsumer:
         try:
             note = IncomingNotification.model_validate(raw)
         except ValidationError:
-            extra = _log_context(raw.get("subscriber_id"), raw.get("notification_id"), raw.get("payload"))
+            extra = _log_context(
+                raw.get("subscriber_id"), raw.get("notification_id"), raw.get("payload")
+            )
             logger.error("malformed notification message", extra=extra)
             return StoreOutcome(should_commit=True)
 
@@ -107,7 +109,10 @@ class NotificationConsumer:
         try:
             stored = self._delivery.store_incoming(note)
         except DatabaseUnavailableError as error:
-            logger.error("PostgreSQL is unavailable, notification will be retried", extra=ctx | {"error": str(error)})
+            logger.error(
+                "PostgreSQL is unavailable, notification will be retried",
+                extra=ctx | {"error": str(error)},
+            )
             return StoreOutcome(should_commit=False, log_context=ctx)
 
         if stored is None:
@@ -115,7 +120,9 @@ class NotificationConsumer:
             return StoreOutcome(should_commit=True, log_context=ctx)
 
         logger.info("notification stored", extra=ctx)
-        return StoreOutcome(should_commit=True, signal_subscriber_id=note.subscriber_id, log_context=ctx)
+        return StoreOutcome(
+            should_commit=True, signal_subscriber_id=note.subscriber_id, log_context=ctx
+        )
 
     def publish_signal(self, subscriber_id: UUID, ctx: dict[str, object] | None = None) -> bool:
         """Отправить сигнал о готовности уведомлений; недоступность Redis не прерывает прием."""

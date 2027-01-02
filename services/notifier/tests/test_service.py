@@ -219,7 +219,11 @@ def test_settings_read_notifier_env_prefix(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("NOTIFIER_CONSUMER_GROUP", "custom-notifier")
     monkeypatch.setenv("NOTIFIER_REDIS_URL", "redis://localhost:6379/5")
     monkeypatch.setenv("NOTIFIER_REDIS_TIMEOUT", "3.5")
+    monkeypatch.setenv("NOTIFIER_REDIS_HEALTH_CHECK_INTERVAL", "7.5")
+    monkeypatch.setenv("NOTIFIER_REDIS_RECONNECT_DELAY", "2.5")
     monkeypatch.setenv("NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS", "90")
+    monkeypatch.setenv("NOTIFIER_MAX_CONNECTIONS_PER_CLIENT", "15")
+    monkeypatch.setenv("NOTIFIER_WS_MAX_MESSAGE_BYTES", "8192")
     monkeypatch.setenv("NOTIFIER_HOST", "0.0.0.0")
     monkeypatch.setenv("NOTIFIER_PORT", "8080")
     monkeypatch.setenv("NOTIFIER_LOG_LEVEL", "DEBUG")
@@ -234,7 +238,11 @@ def test_settings_read_notifier_env_prefix(monkeypatch: pytest.MonkeyPatch):
     assert settings.consumer_group == "custom-notifier"
     assert settings.redis_url == "redis://localhost:6379/5"
     assert settings.redis_timeout == 3.5
+    assert settings.redis_health_check_interval == 7.5
+    assert settings.redis_reconnect_delay == 2.5
     assert settings.retry_initial_interval_seconds == 90
+    assert settings.max_connections_per_client == 15
+    assert settings.ws_max_message_bytes == 8192
     assert settings.host == "0.0.0.0"
     assert settings.port == 8080
     assert settings.log_level == "DEBUG"
