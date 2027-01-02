@@ -27,7 +27,7 @@ from notifier.database.models import Base
 from notifier.database.postgres import PostgresNotifierDatabase
 from notifier.logs import JsonFormatter
 from notifier.main import create_app
-from notifier.metrics import metrics
+from notifier.metrics import make_metrics_handler
 from notifier.settings import Settings
 
 
@@ -116,8 +116,10 @@ def test_notification_not_found_returns_404(database_url: str):
         assert response.json() == {"code": "not_found"}
 
 
-def test_metrics_count_requests_by_route_template_and_status(client: TestClient):
-    assert inspect.iscoroutinefunction(metrics)
+def test_metrics_count_requests_by_route_template_and_status(
+    client: TestClient, database: PostgresNotifierDatabase
+):
+    assert inspect.iscoroutinefunction(make_metrics_handler(database, lambda: 0))
     response = client.get("/metrics")
     assert response.status_code == 200
 
@@ -222,6 +224,11 @@ def test_settings_read_notifier_env_prefix(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("NOTIFIER_REDIS_HEALTH_CHECK_INTERVAL", "7.5")
     monkeypatch.setenv("NOTIFIER_REDIS_RECONNECT_DELAY", "2.5")
     monkeypatch.setenv("NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS", "90")
+    monkeypatch.setenv("NOTIFIER_MAX_DELIVERY_DURATION_SECONDS", "86400")
+    monkeypatch.setenv("NOTIFIER_SIGNAL_CHECK_INTERVAL", "15")
+    monkeypatch.setenv("NOTIFIER_EXPIRE_CHECK_INTERVAL", "120")
+    monkeypatch.setenv("NOTIFIER_SIGNAL_BATCH_SIZE", "50")
+    monkeypatch.setenv("NOTIFIER_EXPIRE_BATCH_SIZE", "40")
     monkeypatch.setenv("NOTIFIER_MAX_CONNECTIONS_PER_CLIENT", "15")
     monkeypatch.setenv("NOTIFIER_WS_MAX_MESSAGE_BYTES", "8192")
     monkeypatch.setenv("NOTIFIER_HOST", "0.0.0.0")
@@ -241,6 +248,11 @@ def test_settings_read_notifier_env_prefix(monkeypatch: pytest.MonkeyPatch):
     assert settings.redis_health_check_interval == 7.5
     assert settings.redis_reconnect_delay == 2.5
     assert settings.retry_initial_interval_seconds == 90
+    assert settings.max_delivery_duration_seconds == 86400
+    assert settings.signal_check_interval == 15.0
+    assert settings.expire_check_interval == 120.0
+    assert settings.signal_batch_size == 50
+    assert settings.expire_batch_size == 40
     assert settings.max_connections_per_client == 15
     assert settings.ws_max_message_bytes == 8192
     assert settings.host == "0.0.0.0"

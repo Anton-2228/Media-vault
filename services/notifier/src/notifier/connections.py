@@ -13,6 +13,7 @@ from notifier.database.dto import NotificationDTO
 from notifier.database.errors import DatabaseUnavailableError
 from notifier.database.interface import DEFAULT_CLAIM_LIMIT
 from notifier.delivery import NotificationDeliveryService
+from notifier.metrics import NOTIFICATION_RETRIES, OPEN_CONNECTIONS
 from notifier.signals import SignalHandler
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,10 @@ class ConnectionHub(SignalHandler):
     def is_accepting(self) -> bool:
         return self._accepting
 
+    @property
+    def open_connections_count(self) -> int:
+        return sum(len(items) for items in self._connections.values())
+
     def has_connections(self, client_id: UUID) -> bool:
         return bool(self._connections.get(client_id))
 
@@ -125,6 +130,7 @@ class ConnectionHub(SignalHandler):
             return None
         conn = ClientConnection(client_id, websocket, expires_at)
         self._connections.setdefault(client_id, []).append(conn)
+        OPEN_CONNECTIONS.set(self.open_connections_count)
         return conn
 
     def unregister(self, connection: ClientConnection) -> None:
@@ -136,6 +142,7 @@ class ConnectionHub(SignalHandler):
         if not items:
             self._connections.pop(connection.client_id, None)
             self._rr_index.pop(connection.client_id, None)
+        OPEN_CONNECTIONS.set(self.open_connections_count)
 
     def schedule_dispatch(self, client_id: UUID) -> None:
         """Запланировать отправку; экземпляр без соединений клиента сигнал пропускает."""
@@ -176,6 +183,8 @@ class ConnectionHub(SignalHandler):
             idx = self._rr_index.get(client_id, 0) % len(connections)
             self._rr_index[client_id] = idx + 1
             if await connections[idx].send_text(frame):
+                if notification.attempts > 1:
+                    NOTIFICATION_RETRIES.inc()
                 logger.info("notification sent", extra=_log_context(notification))
                 return True
             self.unregister(connections[idx])
@@ -186,6 +195,7 @@ class ConnectionHub(SignalHandler):
     ) -> int:
         connections = self._connections.pop(client_id, [])
         self._rr_index.pop(client_id, None)
+        OPEN_CONNECTIONS.set(self.open_connections_count)
         if connections:
             await asyncio.gather(*(conn.close(code, reason) for conn in connections))
             extra = {"client_id": str(client_id), "closed_count": len(connections)}
@@ -196,6 +206,7 @@ class ConnectionHub(SignalHandler):
         connections = [conn for items in self._connections.values() for conn in items]
         self._connections.clear()
         self._rr_index.clear()
+        OPEN_CONNECTIONS.set(0)
         if connections:
             await asyncio.gather(*(conn.close(code, reason) for conn in connections))
         return len(connections)

@@ -14,6 +14,7 @@ from sqlalchemy.sql import ColumnElement
 from notifier.database.dto import NotificationDTO, NotificationState
 from notifier.database.errors import DatabaseUnavailableError, NotificationNotFoundError
 from notifier.database.interface import (
+    DEFAULT_BATCH_SIZE,
     DEFAULT_CLAIM_LIMIT,
     DEFAULT_INITIAL_RETRY_INTERVAL_SECONDS,
     DEFAULT_RETRY_BACKOFF_FACTOR,
@@ -155,6 +156,7 @@ class PostgresNotifierDatabase(NotifierDatabase):
             .values(
                 next_attempt_at=now_expr + delay,
                 retry_interval_seconds=NotificationModel.retry_interval_seconds * backoff_factor,
+                attempts=NotificationModel.attempts + 1,
                 updated_at=now_expr,
             )
             .returning(NotificationModel)
@@ -205,3 +207,88 @@ class PostgresNotifierDatabase(NotifierDatabase):
         )
         with self._transaction() as session:
             return int(session.execute(stmt).rowcount or 0)
+
+    def list_due_subscribers(
+        self,
+        *,
+        limit: int = DEFAULT_BATCH_SIZE,
+        after_subscriber_id: UUID | None = None,
+        now: datetime | None = None,
+    ) -> list[UUID]:
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        now_expr = _now_expr(now)
+        stmt = (
+            select(NotificationModel.subscriber_id)
+            .distinct()
+            .where(
+                NotificationModel.state == NotificationState.PENDING,
+                NotificationModel.next_attempt_at <= now_expr,
+            )
+            .order_by(NotificationModel.subscriber_id.asc())
+            .limit(limit)
+        )
+        if after_subscriber_id is not None:
+            stmt = stmt.where(NotificationModel.subscriber_id > after_subscriber_id)
+        with self._transaction() as session:
+            return list(session.scalars(stmt).all())
+
+    def expire_old_notifications(
+        self,
+        *,
+        max_delivery_seconds: int,
+        limit: int = DEFAULT_BATCH_SIZE,
+        now: datetime | None = None,
+    ) -> list[NotificationDTO]:
+        if max_delivery_seconds < 1 or limit < 1:
+            raise ValueError("max_delivery_seconds and limit must be at least 1")
+        now_expr = _now_expr(now)
+        cutoff = now_expr - func.make_interval(0, 0, 0, 0, 0, 0, max_delivery_seconds)
+        expired = (
+            select(NotificationModel.id)
+            .where(
+                NotificationModel.state == NotificationState.PENDING,
+                NotificationModel.received_at <= cutoff,
+            )
+            .order_by(NotificationModel.received_at.asc(), NotificationModel.id.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .cte("expired")
+        )
+        stmt = (
+            update(NotificationModel)
+            .where(
+                NotificationModel.id == expired.c.id,
+                NotificationModel.state == NotificationState.PENDING,
+            )
+            .values(state=NotificationState.UNDELIVERED, updated_at=now_expr)
+            .returning(NotificationModel)
+        )
+        with self._transaction() as session:
+            items = [NotificationMapper.to_dto(model) for model in session.scalars(stmt).all()]
+        items.sort(key=lambda item: (item.received_at, item.id))
+        return items
+
+    def cancel_pending_notifications(
+        self, subscriber_id: UUID, *, now: datetime | None = None
+    ) -> int:
+        now_expr = _now_expr(now)
+        stmt = (
+            update(NotificationModel)
+            .where(
+                NotificationModel.subscriber_id == subscriber_id,
+                NotificationModel.state == NotificationState.PENDING,
+            )
+            .values(state=NotificationState.CANCELLED, updated_at=now_expr)
+        )
+        with self._transaction() as session:
+            return int(session.execute(stmt).rowcount or 0)
+
+    def count_notifications_by_state(self) -> dict[NotificationState, int]:
+        stmt = select(NotificationModel.state, func.count()).group_by(NotificationModel.state)
+        with self._transaction() as session:
+            rows = session.execute(stmt).all()
+        counts = {state: 0 for state in NotificationState}
+        for state_value, count in rows:
+            counts[NotificationState(state_value)] = count
+        return counts

@@ -76,12 +76,12 @@
   - [x] 6.1б subscriptions: база и таблица подписок
   - [x] 6.1в subscriptions: подписки сервиса-пользователя и подбор подписок по событию
   - [x] 6.1г subscriptions: консьюмер событий, уведомления в кафку, поручение об отзыве
-- [ ] 6.2 notifier: доставка уведомлений
+- [x] 6.2 notifier: доставка уведомлений
   - [x] 6.2а notifier: каркас сервиса
   - [x] 6.2б notifier: база и таблица уведомлений
   - [x] 6.2в notifier: консьюмер уведомлений, взятие в отправку, политика ретраев
   - [x] 6.2г notifier: web socket соединения и сигналы Redis между экземплярами
-  - [ ] 6.2д notifier: приложение Celery, метрики, поручения auth
+  - [x] 6.2д notifier: приложение Celery, метрики, поручения auth
 - [ ] 7.1 gateway
   - [ ] 7.1а gateway: запуск в compose, TLS, маршруты
   - [ ] 7.1б gateway: внешние проверки токенов
@@ -1464,6 +1464,8 @@ services/<имя>/
 - Блокировка закрывает соединения на всех экземплярах.
 - Отзыв отменяет недоставленные уведомления; повтор поручения безвреден.
 - При недоступном Redis поручение не подтверждено.
+
+Сделано так (6.2д): добавлена зависимость `celery[redis]`, настройки разделены на `CelerySettings`, `WorkerSettings` и `Settings` (`NOTIFIER_MAX_DELIVERY_DURATION_SECONDS`, `NOTIFIER_SIGNAL_CHECK_INTERVAL`, `NOTIFIER_EXPIRE_CHECK_INTERVAL`, `NOTIFIER_SIGNAL_BATCH_SIZE`, `NOTIFIER_EXPIRE_BATCH_SIZE`) в `settings.py`, `compose.yaml`, `.env.example` сервиса и корня. Добавлена миграция `0002_notification_attempts.py` со счетчиком попыток `attempts` (для точного подсчета ретраев в том числе после сброса расписания) и методы БД `list_due_subscribers` (порционный обход по курсору `subscriber_id`), `expire_old_notifications` (атомарный перевод `pending` старше недельного срока в `undelivered` с `FOR UPDATE SKIP LOCKED`), `cancel_pending_notifications` и `count_notifications_by_state` (`src/notifier/database/`). Реализованы приложение Celery (`src/notifier/tasks.py`, `worker.py`, `beat.py`, очередь `notifier`, `acks_late`, пул `threads`, сервер метрик воркера, контейнеры `notifier-worker` и `notifier-beat` в `compose.yaml`) с периодическими задачами `notifier.signal_due_notifications` (рассылка сигналов порциями с изоляцией ошибок) и `notifier.expire_old_notifications` (недельный срок доставки → `undelivered`, запись `ERROR` с `client_id`, `notification_id` и `operation_id`, рост `notifier_notifications_undelivered_total`, сохранение записи в БД), метрики Prometheus (`notifier_notifications`, `notifier_notification_retries_total`, `notifier_notifications_undelivered_total`, `notifier_open_connections` в `metrics.py` и `connections.py`), а также прием поручений сервиса авторизации `POST /internal/auth-orders` (`src/notifier/orders.py`, `api/internal.py`, `api/errors.py`: `block` рассылает сигнал закрытия соединений без отмены уведомлений, `revoke` отменяет `pending`-уведомления и рассылает сигнал закрытия, повтор идемпотентен, недоступность Redis или PostgreSQL дает `503` без подтверждения поручения). Обновлены `services/notifier/README.md` и `services/redis/README.md`, добавлены тесты в `tests/test_tasks_metrics_orders.py` и `tests/test_service.py`. Проверены `pytest` (57 тестов), `ruff check`, `ruff format --check` и запуск сервиса тремя способами.
 
 ### Этап 7. Край, окружение, эксплуатация
 

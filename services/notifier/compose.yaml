@@ -1,19 +1,25 @@
-# Настройки сервиса-нотифайера и миграций при запуске через Docker Compose.
-x-notifier-environment: &notifier-environment
+# Общие настройки HTTP/WebSocket-сервиса и воркера Celery сервиса-нотифайера.
+x-notifier-worker-environment: &notifier-worker-environment
   NOTIFIER_DATABASE_URL: postgresql+psycopg://notifier:${NOTIFIER_DB_PASSWORD:-notifier}@notifier-db:5432/notifier
-  NOTIFIER_KAFKA_BOOTSTRAP_SERVERS: ${NOTIFIER_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
-  # Тот же предел, что у брокера (KAFKA_MESSAGE_MAX_BYTES).
-  NOTIFIER_KAFKA_MAX_MESSAGE_BYTES: ${NOTIFIER_KAFKA_MAX_MESSAGE_BYTES:-16777216}
   NOTIFIER_REDIS_URL: ${NOTIFIER_REDIS_URL:-redis://redis:6379/2}
-  NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS: ${NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS:-60}
-  NOTIFIER_MAX_CONNECTIONS_PER_CLIENT: ${NOTIFIER_MAX_CONNECTIONS_PER_CLIENT:-10}
-  NOTIFIER_WS_MAX_MESSAGE_BYTES: ${NOTIFIER_WS_MAX_MESSAGE_BYTES:-4096}
+  NOTIFIER_SIGNAL_CHECK_INTERVAL: ${NOTIFIER_SIGNAL_CHECK_INTERVAL:-10}
+  NOTIFIER_EXPIRE_CHECK_INTERVAL: ${NOTIFIER_EXPIRE_CHECK_INTERVAL:-60}
+  NOTIFIER_SIGNAL_BATCH_SIZE: ${NOTIFIER_SIGNAL_BATCH_SIZE:-100}
+  NOTIFIER_EXPIRE_BATCH_SIZE: ${NOTIFIER_EXPIRE_BATCH_SIZE:-100}
+  NOTIFIER_MAX_DELIVERY_DURATION_SECONDS: ${NOTIFIER_MAX_DELIVERY_DURATION_SECONDS:-604800}
   NOTIFIER_LOG_LEVEL: ${NOTIFIER_LOG_LEVEL:-INFO}
 
 services:
   notifier:
     build: .
-    environment: *notifier-environment
+    environment:
+      <<: *notifier-worker-environment
+      NOTIFIER_KAFKA_BOOTSTRAP_SERVERS: ${NOTIFIER_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      # Тот же предел, что у брокера (KAFKA_MESSAGE_MAX_BYTES).
+      NOTIFIER_KAFKA_MAX_MESSAGE_BYTES: ${NOTIFIER_KAFKA_MAX_MESSAGE_BYTES:-16777216}
+      NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS: ${NOTIFIER_RETRY_INITIAL_INTERVAL_SECONDS:-60}
+      NOTIFIER_MAX_CONNECTIONS_PER_CLIENT: ${NOTIFIER_MAX_CONNECTIONS_PER_CLIENT:-10}
+      NOTIFIER_WS_MAX_MESSAGE_BYTES: ${NOTIFIER_WS_MAX_MESSAGE_BYTES:-4096}
     ports:
       - "127.0.0.1:${NOTIFIER_PUBLISHED_PORT:-8006}:8000"
     depends_on:
@@ -21,10 +27,35 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  notifier-worker:
+    build: .
+    environment: *notifier-worker-environment
+    # --quiet убирает стартовый баннер: он печатается мимо json-логов.
+    command: ["celery", "-A", "notifier.worker", "--quiet", "worker"]
+    depends_on:
+      notifier-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Ровно один экземпляр: второй beat запускал бы каждую задачу дважды.
+  notifier-beat:
+    build: .
+    environment:
+      NOTIFIER_REDIS_URL: ${NOTIFIER_REDIS_URL:-redis://redis:6379/2}
+      NOTIFIER_SIGNAL_CHECK_INTERVAL: ${NOTIFIER_SIGNAL_CHECK_INTERVAL:-10}
+      NOTIFIER_EXPIRE_CHECK_INTERVAL: ${NOTIFIER_EXPIRE_CHECK_INTERVAL:-60}
+      NOTIFIER_LOG_LEVEL: ${NOTIFIER_LOG_LEVEL:-INFO}
+    # Файл расписания — во временной директории: рабочая директория образа не пишется.
+    command:
+      ["celery", "-A", "notifier.beat", "--quiet", "beat", "--schedule", "/tmp/celerybeat-schedule"]
+    restart: unless-stopped
+
   notifier-migrate:
     build: .
     command: ["alembic", "upgrade", "head"]
-    environment: *notifier-environment
+    environment:
+      NOTIFIER_DATABASE_URL: postgresql+psycopg://notifier:${NOTIFIER_DB_PASSWORD:-notifier}@notifier-db:5432/notifier
+      NOTIFIER_LOG_LEVEL: ${NOTIFIER_LOG_LEVEL:-INFO}
     depends_on:
       notifier-db:
         condition: service_healthy

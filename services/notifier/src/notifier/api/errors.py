@@ -5,6 +5,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from notifier.database.errors import DatabaseUnavailableError, NotificationNotFoundError
+from notifier.signals import SignalPublishError
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,14 @@ def register_error_handlers(app: FastAPI) -> None:
             extra["client_id"] = client_id
         logger.error("PostgreSQL is unavailable", exc_info=error, extra=extra)
         return JSONResponse({"code": "database_unavailable"}, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    @app.exception_handler(SignalPublishError)
+    async def signal_channel_unavailable(
+        request: Request, error: SignalPublishError
+    ) -> JSONResponse:
+        return JSONResponse(
+            {"code": "signal_channel_unavailable"}, status.HTTP_503_SERVICE_UNAVAILABLE
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:

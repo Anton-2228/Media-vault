@@ -2,7 +2,17 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, Index, MetaData, Text, func, text
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Index,
+    Integer,
+    MetaData,
+    Text,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -35,6 +45,10 @@ class NotificationModel(Base):
         CheckConstraint(
             "retry_interval_seconds > 0",
             name="ck_notifications_positive_retry_interval",
+        ),
+        CheckConstraint(
+            "attempts >= 0",
+            name="ck_notifications_non_negative_attempts",
         ),
         # Взятие в отправку, сброс расписания и отмена ожидающих уведомлений получателя.
         Index(
@@ -72,4 +86,5 @@ class NotificationModel(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     retry_interval_seconds: Mapped[int] = mapped_column(BigInteger)
+    attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

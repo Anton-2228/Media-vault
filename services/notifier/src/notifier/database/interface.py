@@ -3,11 +3,12 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from notifier.database.dto import NotificationDTO
+from notifier.database.dto import NotificationDTO, NotificationState
 
 DEFAULT_INITIAL_RETRY_INTERVAL_SECONDS = 60
 DEFAULT_RETRY_BACKOFF_FACTOR = 2
 DEFAULT_CLAIM_LIMIT = 100
+DEFAULT_BATCH_SIZE = 100
 
 
 class NotifierDatabase(ABC):
@@ -80,3 +81,33 @@ class NotifierDatabase(ABC):
         now: datetime | None = None,
     ) -> int:
         """Одним запросом сбросить `next_attempt_at` и интервал ожидающих уведомлений получателя."""
+
+    @abstractmethod
+    def list_due_subscribers(
+        self,
+        *,
+        limit: int = DEFAULT_BATCH_SIZE,
+        after_subscriber_id: UUID | None = None,
+        now: datetime | None = None,
+    ) -> list[UUID]:
+        """Вернуть порцию получателей с ожидающими уведомлениями с наступившим временем попытки."""
+
+    @abstractmethod
+    def expire_old_notifications(
+        self,
+        *,
+        max_delivery_seconds: int,
+        limit: int = DEFAULT_BATCH_SIZE,
+        now: datetime | None = None,
+    ) -> list[NotificationDTO]:
+        """Атомарно перевести порцию просроченных ожидающих уведомлений в `undelivered`."""
+
+    @abstractmethod
+    def cancel_pending_notifications(
+        self, subscriber_id: UUID, *, now: datetime | None = None
+    ) -> int:
+        """Одним запросом отменить все ожидающие уведомления отозванного сервиса-пользователя."""
+
+    @abstractmethod
+    def count_notifications_by_state(self) -> dict[NotificationState, int]:
+        """Посчитать количество уведомлений в каждом состоянии для метрик Prometheus."""

@@ -5,12 +5,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from notifier.api.errors import register_error_handlers
+from notifier.api.internal import internal_router
 from notifier.api.websocket import router as websocket_router
 from notifier.connections import ConnectionHub
 from notifier.consumer import NotificationConsumer
 from notifier.database.interface import NotifierDatabase
 from notifier.delivery import NotificationDeliveryService, RetryPolicy
-from notifier.metrics import MetricsMiddleware, metrics
+from notifier.metrics import MetricsMiddleware, make_metrics_handler
+from notifier.orders import AuthOrderService
 from notifier.settings import Settings
 from notifier.signals import RedisSignalSubscriber, SignalPublisher, SignalSubscriber
 
@@ -32,6 +34,7 @@ def create_app(
     """
     retry_policy = RetryPolicy(initial_interval_seconds=settings.retry_initial_interval_seconds)
     delivery = NotificationDeliveryService(database, retry_policy)
+    orders = AuthOrderService(database, signals)
     active_subscriber = subscriber
     if active_subscriber is None and subscribe_signals:
         active_subscriber = RedisSignalSubscriber(
@@ -73,11 +76,17 @@ def create_app(
     app = FastAPI(title="Media Vault: notifier", lifespan=lifespan)
     app.state.database = database
     app.state.delivery = delivery
+    app.state.orders = orders
     app.state.signals = signals
     app.state.hub = hub
     app.state.settings = settings
     app.add_middleware(MetricsMiddleware)
-    app.add_api_route("/metrics", metrics, include_in_schema=False)
+    app.add_api_route(
+        "/metrics",
+        make_metrics_handler(database, lambda: hub.open_connections_count),
+        include_in_schema=False,
+    )
     app.include_router(websocket_router)
+    app.include_router(internal_router)
     register_error_handlers(app)
     return app

@@ -19,6 +19,7 @@ class NotificationMapper:
             received_at=model.received_at,
             next_attempt_at=model.next_attempt_at,
             retry_interval_seconds=model.retry_interval_seconds,
+            attempts=model.attempts,
             updated_at=model.updated_at,
         )
 
@@ -39,4 +40,5 @@ class NotificationMapper:
             payload=payload,
             state=state,
             retry_interval_seconds=retry_interval_seconds,
+            attempts=0,
         )

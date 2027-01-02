@@ -26,4 +26,5 @@ class NotificationDTO(BaseModel):
     received_at: datetime
     next_attempt_at: datetime
     retry_interval_seconds: int = Field(gt=0)
+    attempts: int = Field(0, ge=0)
     updated_at: datetime
